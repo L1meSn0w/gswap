@@ -56,6 +56,147 @@ class GSwapTests(unittest.TestCase):
             doc["email"] = email
         return doc
 
+    AGY_QUOTA = (
+        "Gemini Models\tWeekly Limit Remaining\t60%\t2026-11-04T18:50:12Z\n"
+        "Gemini Models\tFive Hour Limit Remaining\t100%\t2026-11-01T12:11:23Z\n"
+        "Claude and GPT models\tWeekly Limit Remaining\t92%\t2026-11-04T22:45:46Z\n"
+        "Claude and GPT models\tFive Hour Limit Remaining\tdisabled\t\n"
+    )
+
+    def test_agy_cli_quota_parsed_and_read_in_isolated_home(self):
+        groups = gswap.parse_agy_cli_quota(self.AGY_QUOTA)
+        self.assertEqual([g["name"] for g in groups], ["Gemini Models", "Claude and GPT models"])
+        self.assertEqual(groups[0]["windows"]["weekly"]["used_percent"], 40.0)
+        self.assertTrue(groups[1]["windows"]["5h"]["disabled"])
+        self.assertEqual(gswap.gemini_headroom({"groups": groups}), 60.0)
+        live = gswap.cli_token_path(self.home)
+        live.parent.mkdir(parents=True)
+        live.write_text("LIVE")
+        agy = self.home / "bin" / "agy"
+        agy.parent.mkdir()
+        agy.write_text("#!/bin/sh\n")
+        seen = {}
+
+        def run(argv, **kw):
+            fake = Path(kw["env"]["HOME"])
+            seen["home"] = fake
+            seen["token"] = json.loads(gswap.cli_token_path(fake).read_text())["token"]["refresh_token"]
+            self.assertTrue(gswap.cli_marker_path(fake).exists(), "keyring must be bypassed")
+            self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", kw["env"])
+            self.assertEqual(argv[1:], ["-p", "/quota"])
+            return gswap.subprocess.CompletedProcess(argv, 0, self.AGY_QUOTA, "")
+
+        with patch.dict(os.environ, {"AGY_BIN": str(agy), "DBUS_SESSION_BUS_ADDRESS": "unix:x"}), \
+             patch.object(gswap.subprocess, "run", side_effect=run):
+            got = gswap.agy_cli_quota_groups(self.sample_token("1//slot-b"), home=self.home)
+        self.assertEqual(got, groups)
+        self.assertEqual(seen["token"], "1//slot-b")
+        self.assertNotEqual(seen["home"], self.home)
+        self.assertFalse(seen["home"].exists(), "temporary HOME removed")
+        self.assertEqual(live.read_text(), "LIVE", "live agy login untouched")
+
+    def test_quota_falls_back_to_summary_without_flash_gemini(self):
+        def urlopen(req, timeout=0):
+            url = req.full_url
+            body = ({"paidTier": {"name": "Google AI Ultra"}, "cloudaicompanionProject": "p"} if "loadCodeAssist" in url else
+                    {"groups": [{"displayName": "Claude and GPT models", "buckets": [
+                        {"window": "weekly", "remainingFraction": 0.92, "resetTime": "2026-11-04T22:45:46Z"}]}]}
+                    if "retrieveUserQuotaSummary" in url else self.fail("fetchAvailableModels must not be used: " + url))
+            class R:
+                def __enter__(s): return s
+                def __exit__(s, *a): return False
+                def read(s): return json.dumps(body).encode()
+            return R()
+        with patch.object(gswap, "agy_cli_quota_groups", side_effect=gswap.AgySwapError("agy missing")), \
+             patch.object(gswap.urllib.request, "urlopen", side_effect=urlopen):
+            _, info = gswap.fetch_quota_summary(self.sample_token("1//x"), home=self.home)
+        self.assertEqual([g["name"] for g in info["groups"]], ["Claude and GPT models"])
+        self.assertEqual(info["source"], "code-assist-summary")
+        self.assertIn("agy missing", info["gemini_error"])
+        self.assertIsNone(gswap.gemini_headroom(info), "unknown Gemini is neither 0 nor full")
+
+    def test_best_switches_only_when_another_slot_has_more_gemini(self):
+        def status(active):
+            rows = [{"slot": 1, "email": "a@x", "active": active == 1,   # 20%：已进最后一段
+                     "quota": {"groups": gswap.parse_agy_cli_quota(self.AGY_QUOTA.replace("60%", "20%"))}},
+                    {"slot": 2, "email": "b@x", "active": active == 2,
+                     "quota": {"groups": gswap.parse_agy_cli_quota(self.AGY_QUOTA.replace("60%", "95%"))}},
+                    {"slot": 3, "email": "c@x", "active": False, "quota_error": "boom"}]
+            for r in rows:
+                r["gemini_headroom"] = gswap.gemini_headroom(r.get("quota"))
+            return {"accounts": rows}
+        with patch.object(gswap, "collect_status", return_value=status(2)), \
+             patch.object(gswap, "switch_to", side_effect=AssertionError("already best")):
+            self.assertEqual(gswap.switch_best(home=self.home), 0)
+        with patch.object(gswap, "collect_status", return_value=status(1)), \
+             patch.object(gswap, "switch_to", return_value={"slot": 2, "email": "b@x", "alias": "b"}) as sw:
+            self.assertEqual(gswap.switch_best(home=self.home), 0)
+        sw.assert_called_once_with("2", home=self.home)
+        with patch.object(gswap, "collect_status", return_value={"accounts": [{"slot": 1, "active": True, "quota_error": "x"}]}):
+            self.assertEqual(gswap.switch_best(home=self.home), 1)
+
+    def test_best_two_phase_expiring_high_sticky_low_pace_and_blocked(self):
+        # 11-01 两段式（与 Codex 规则一致）。
+        now = gswap.dt.datetime(2026, 11, 1, 9, 0, tzinfo=gswap.dt.timezone.utc)
+        def q(week, week_reset, five=100, five_reset="2026-11-01T12:00:00Z"):
+            return {"groups": [{"name": "Gemini Models", "windows": {
+                "weekly": gswap._quota_window(week, week_reset), "5h": gswap._quota_window(five, five_reset)}}]}
+        def row(slot, active, quota):
+            return {"slot": slot, "email": f"{slot}@x", "active": active, "quota": quota}
+        cur = row(2, True, q(95, "2026-11-07T09:00:00Z"))
+        sooner = row(1, False, q(59, "2026-11-04T18:00:00Z"))
+        self.assertEqual(gswap.best_slot([sooner, row(2, False, cur["quota"])], now)["slot"], 1, "高余额段：先重置的先用")
+        self.assertEqual(gswap.best_slot([sooner, cur], now)["slot"], 1, "当前号更晚重置：先用临期的高余额号")
+        self.assertEqual(sooner["score"]["stage"], "high")
+        lead = row(1, True, q(31, "2026-11-04T18:00:00Z"))
+        full = row(2, False, q(100, "2026-11-07T09:00:00Z"))
+        self.assertEqual(gswap.best_slot([lead, full], now)["slot"], 1, "临期号还在 30% 以上：不因对方更满而换")
+        lead["quota"] = q(29, "2026-11-04T18:00:00Z")
+        self.assertEqual(gswap.best_slot([lead, full], now)["slot"], 2, "跌破 30%：换到高余额号")
+        expiring = row(1, False, q(12, "2026-11-01T20:00:00Z"))
+        self.assertEqual(gswap.best_slot([expiring, row(2, True, q(95, "2026-11-07T09:00:00Z"))], now)["slot"], 1,
+                         "24h 内重置且有余额：先用")
+        blocked = row(1, False, q(80, "2026-11-02T20:00:00Z", five=3, five_reset="2026-11-01T12:00:00Z"))
+        self.assertEqual(gswap.best_slot([blocked, row(2, True, q(40, "2026-11-07T09:00:00Z"))], now)["slot"], 2,
+                         "5h 用完且 3 小时后才恢复：暂不可用")
+        a_low = row(1, True, q(20, "2026-11-06T09:00:00Z"))      # 4/天
+        b_low = row(2, False, q(25, "2026-11-07T09:00:00Z"))     # 4.2/天，更晚重置、只高 4%
+        self.assertEqual(gswap.best_slot([a_low, b_low], now)["slot"], 1, "最后一段：更晚重置差距不足 10% 不换")
+        b_low["quota"] = q(22, "2026-11-05T09:00:00Z")           # 5.5/天，更早重置
+        self.assertEqual(gswap.best_slot([a_low, b_low], now)["slot"], 2, "最后一段：更早重置且节奏不低就换")
+        self.assertIn("last stretch", gswap.score_reason(b_low))
+
+    def test_auto_switch_skips_while_background_agy_runs_and_logs(self):
+        ps = ("  10 /home/x/.local/bin/agy --output-format stream-json --input-format stream-json --model m\n"
+              "  11 /home/x/.local/bin/agy -p /quota\n  12 /home/x/.local/bin/agy --model m --effort medium\n")
+        with patch.object(gswap.subprocess, "run", return_value=gswap.subprocess.CompletedProcess([], 0, ps, "")):
+            self.assertEqual(gswap.busy_agy_tasks(self.home), ["agy pid 10"], "交互终端与额度查询不算占用")
+        def pair(a_pct):
+            return {"accounts": [
+                {"slot": 1, "email": "a@x", "active": True, "quota": {"groups": gswap.parse_agy_cli_quota(self.AGY_QUOTA.replace("60%", f"{a_pct}%"))}},
+                {"slot": 2, "email": "b@x", "active": False, "quota": {"groups": gswap.parse_agy_cli_quota(self.AGY_QUOTA.replace("60%", "95%"))}}]}
+        with patch.object(gswap, "busy_agy_tasks", return_value=["agy pid 10"]), \
+             patch.object(gswap, "collect_status", return_value=pair(25)), \
+             patch.object(gswap, "switch_to", side_effect=AssertionError("busy, 25%>=20%: no switch")):
+            self.assertEqual(gswap.auto_switch(home=self.home), 0)
+        with patch.object(gswap, "busy_agy_tasks", return_value=["agy pid 10"]), \
+             patch.object(gswap, "collect_status", return_value=pair(15)), \
+             patch.object(gswap, "switch_to", return_value={"slot": 2, "email": "b@x", "alias": "b"}) as fsw:
+            self.assertEqual(gswap.auto_switch(home=self.home), 0)
+        fsw.assert_called_once_with("2", home=self.home)
+        rows = {"accounts": [
+            {"slot": 1, "email": "a@x", "active": True, "quota": {"groups": gswap.parse_agy_cli_quota(self.AGY_QUOTA.replace("60%", "20%"))}},
+            {"slot": 2, "email": "b@x", "active": False, "quota": {"groups": gswap.parse_agy_cli_quota(self.AGY_QUOTA.replace("60%", "95%"))}}]}
+        with patch.object(gswap, "busy_agy_tasks", return_value=[]), \
+             patch.object(gswap, "collect_status", return_value=rows), \
+             patch.object(gswap, "switch_to", return_value={"slot": 2, "email": "b@x", "alias": "b"}) as sw:
+            self.assertEqual(gswap.auto_switch(home=self.home), 0)
+        sw.assert_called_once_with("2", home=self.home)
+        log = [json.loads(l) for l in (gswap.swap_dir(self.home) / "auto.jsonl").read_text().splitlines()]
+        self.assertEqual([r["action"] for r in log], ["skip_busy", "switched", "switched"])
+        self.assertIn("forced_busy", log[1])
+        self.assertEqual(log[2]["to"], "b@x")
+
     def test_parse_json_and_base64_and_antigravity_tools_nested(self):
         raw = self.sample_token("1//refresh-a", email="alice@example.com")
         parsed1 = gswap.parse_token_blob(json.dumps(raw))
@@ -219,8 +360,8 @@ class GSwapTests(unittest.TestCase):
         gswap.upsert_account(t2, home=self.home, make_active=False)
         gswap.sync_live_stores(t1, home=self.home)
 
-        # Choose "1" (rotate next AGY account -> bob), then "q" (quit)
-        with patch("builtins.input", side_effect=["1", "q"]):
+        # Choose "2" (switch to bob), then "q" (quit)
+        with patch("builtins.input", side_effect=["2", "q"]):
             rc = gswap.interactive_menu(home=self.home)
         self.assertEqual(rc, 0)
         self.assertEqual(gswap.detect_active_slot(gswap.load_sequence(self.home), home=self.home), "2")
@@ -285,9 +426,9 @@ class GSwapTests(unittest.TestCase):
             gswap.print_unified_status(include_quota=False, home=self.home)
         self.assertIn("[AGY激活]", buf_zh.getvalue())
 
-        # Switch language to 'en' via interactive menu ('l' -> 'q')
+        # Switch language to 'en' via interactive menu (More -> 'l' -> 'q')
         gswap.set_lang(None)
-        with patch("builtins.input", side_effect=["l", "q"]):
+        with patch("builtins.input", side_effect=["m", "l", "q"]):
             rc = gswap.interactive_menu(home=self.home)
         self.assertEqual(rc, 0)
         self.assertEqual(gswap.get_lang(self.home), "en")

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gswap"
-version = "0.3.0"
+version = "0.4.0"
 description = "Interactive multi-account switcher, runner & real-time quota viewer for Google CLI tools: Antigravity (agy), Colab, Drive (rclone), and Google Cloud (gcloud)."
 readme = "README.md"
 license = { text = "MIT" }
@@ -35,4 +35,4 @@ Repository = "https://github.com/L1meSn0w/gswap"
 gswap = "gswap:main"
 
 [tool.setuptools]
-py-modules = ["gswap"]
+py-modules = ["gswap", "quota_recommend"]

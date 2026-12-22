@@ -12,26 +12,16 @@ Unifies Google multi-account management across:
     and default project routing.
 
 Usage:
-  gswap                              Launch interactive menu (or print status if non-TTY)
-  gswap menu | -i                    Launch interactive menu explicitly
-  gswap status | -s                  Unified status across all Google accounts
-  gswap quota | -q [acct]            Unified status + Colab CU + Antigravity model quotas
-  gswap list                         Compact table of accounts and wired services
-  gswap next | sw                    Rotate to the next Antigravity CLI account
-  gswap use <acct> [all|agy|gcloud]  Switch active default account (agy & gcloud)
-  gswap <acct> colab <args...>       Run colab-cli as <acct>
-  gswap <acct> usage                 Show Colab CU balance / burn rate / active sessions
-  gswap <acct> drive <args...>       Run rclone as <acct> (":path" -> "<remote>:path")
-  gswap <acct> gcloud <args...>      Run gcloud under <acct>'s configuration & project
-  gswap <acct> agy [args...]         Switch active agy to <acct> (and optionally exec agy)
-  gswap login <acct> <service>       Interactive OAuth for agy | colab | drive | gcloud
-  gswap add [--discover|--from-...]  Import Antigravity account into vault
-  gswap remove <slot|email>          Remove an Antigravity account slot
-  gswap sync-trainpool               Regenerate train-pool Colab account registry
-  gswap lang [zh|en]                 Show or switch UI language (Simplified Chinese / English)
+  gswap                              Open the menu: pick an account, quotas, everything else
 
-Options:
-  --lang, -L <zh|en>                 Override display language for this invocation
+For scripts and agents (people use the menu):
+  gswap status|quota [acct] [--json] Account status / with live quotas
+  gswap best [--json]                Switch agy to the recommended account
+  gswap auto [--dry-run] [--json]    Same, only when no background agy work is running
+  gswap use <acct> [all|agy|gcloud]  Switch the default account
+  gswap <acct> colab|usage|drive|gcloud|agy [args...]   Run a service as <acct>
+  gswap login <acct> <service>       OAuth for agy | colab | drive | gcloud
+  gswap sync-trainpool               Regenerate the train-pool Colab registry
 """
 from __future__ import annotations
 
@@ -84,26 +74,16 @@ gswap — Google 多账号切换、服务分发与算力/额度管理中心
   - Google Cloud (`gcloud`) — 多账号命名配置隔离、全局默认配置切换与默认项目路由。
 
 用法:
-  gswap                              启动交互式菜单 (非 TTY 环境则输出统一状态)
-  gswap menu | -i                    显式启动交互式菜单
-  gswap status | -s                  查看所有 Google 账号的统一绑定与激活状态
-  gswap quota | -q [acct]            并发查询所有(或指定)账号的 Colab CU 与 AGY 模型额度
-  gswap list                         紧凑表格列出账号与已绑定服务
-  gswap next | sw                    快速轮换到下一个 Antigravity CLI 账号
-  gswap use <acct> [all|agy|gcloud]  切换全局默认账号 (同时或单独切换 agy 与 gcloud)
-  gswap <acct> colab <args...>       以 <acct> 身份运行 colab-cli
-  gswap <acct> usage                 查看 <acct> 的 Colab CU 算力余额与活跃会话
-  gswap <acct> drive <args...>       以 <acct> 身份运行 rclone (":path" 自动展开为 "<remote>:path")
-  gswap <acct> gcloud <args...>      以 <acct> 的配置与默认 project 运行 gcloud
-  gswap <acct> agy [args...]         切换当前 agy 到 <acct> (若有后续参数则直接透传执行 agy)
-  gswap login <acct> <service>       交互式 OAuth 授权绑定 (agy | colab | drive | gcloud)
-  gswap add [--discover|--from-...]  导入 Antigravity 账号凭据到金库
-  gswap remove <slot|email>          移除指定 Antigravity 账号槽位
-  gswap sync-trainpool               生成训练池 Colab 账号注册表
-  gswap lang [zh|en]                 查看或切换界面语言 (简体中文 / English)
+  gswap                              打开菜单：选号、切到推荐账号、看额度，其他功能都在里面
 
-全局选项:
-  --lang, -L <zh|en>                 临时指定本次命令输出语言
+以下供脚本和 Agent 调用，平时用菜单即可:
+  gswap status|quota [acct] [--json] 账号状态 / 附带实时额度
+  gswap best [--json]                切到推荐的 AGY 账号
+  gswap auto [--dry-run] [--json]    同上，但有后台 agy 任务时不切
+  gswap use <acct> [all|agy|gcloud]  切换默认账号
+  gswap <acct> colab|usage|drive|gcloud|agy [args...]   以 <acct> 身份运行该服务
+  gswap login <acct> <service>       OAuth 授权绑定 (agy | colab | drive | gcloud)
+  gswap sync-trainpool               生成训练池 Colab 账号注册表
 """
 
 
@@ -713,40 +693,64 @@ def fetch_quota_summary(
         or (assist.get("currentTier") or {}).get("name")
         or "Unknown Tier"
     )
-    quota_raw = post_json(
-        f"{CODE_ASSIST_BASE}/v1internal:retrieveUserQuotaSummary",
-        {"project": proj} if proj else {},
-    )
-    models_raw: dict[str, Any] = {}
+    # Model quotas come from agy's own read-only `/quota`, run in an isolated HOME. If that fails, only
+    # retrieveUserQuotaSummary groups are used: fetchAvailableModels reports a single Flash model's quota.
+    groups: list[dict[str, Any]] = []
+    cli_error: str | None = None
     try:
-        models_raw = post_json(
-            f"{CODE_ASSIST_BASE}/v1internal:fetchAvailableModels",
+        groups = agy_cli_quota_groups(updated, home=home)
+    except Exception as exc:
+        cli_error = str(exc)
+    if not groups:
+        quota_raw = post_json(
+            f"{CODE_ASSIST_BASE}/v1internal:retrieveUserQuotaSummary",
             {"project": proj} if proj else {},
         )
-    except Exception:
-        models_raw = {}
+        groups = summary_quota_groups(quota_raw)
 
-    groups: list[dict[str, Any]] = []
-    models_map = models_raw.get("models") or {}
-    gemini_model = models_map.get("gemini-3.8-flash-tiered") or models_map.get("gemini-2.5-pro")
-    if gemini_model and isinstance(gemini_model.get("quotaInfo"), dict):
-        qi = gemini_model["quotaInfo"]
-        rem = qi.get("remainingFraction")
-        rem_pct = round(float(rem) * 100.0, 1) if rem is not None else 0.0
-        groups.append(
-            {
-                "name": "Gemini Models",
-                "windows": {
-                    "current": {
-                        "remaining_fraction": float(rem) if rem is not None else 0.0,
-                        "remaining_percent": rem_pct,
-                        "used_percent": round(100.0 - rem_pct, 1),
-                        "reset_time": qi.get("resetTime") or "",
-                    }
-                },
-            }
+    info: dict[str, Any] = {
+        "tier": tier,
+        "project": proj or "",
+        "groups": groups,
+        "source": "agy-cli" if not cli_error else "code-assist-summary",
+    }
+    if cli_error:
+        info["gemini_error"] = _t(
+            f"Gemini 额度需 agy /quota 读取，本次失败：{cli_error}",
+            f"Gemini quota needs agy /quota, which failed: {cli_error}",
+            home=home,
         )
+    return updated, info
 
+
+def _quota_window(remaining: float | None, reset: str = "", disabled: bool = False) -> dict[str, Any]:
+    if disabled or remaining is None:
+        return {"disabled": True, "remaining_percent": None, "used_percent": None, "reset_time": reset}
+    rem = round(float(remaining), 1)
+    return {"remaining_fraction": rem / 100.0, "remaining_percent": rem,
+            "used_percent": round(100.0 - rem, 1), "reset_time": reset}
+
+
+AGY_CLI_WINDOWS = {"Weekly Limit Remaining": "weekly", "Five Hour Limit Remaining": "5h"}
+
+
+def parse_agy_cli_quota(text: str) -> list[dict[str, Any]]:
+    """`agy -p /quota` 每行「组\t窗口\t剩余%|disabled\t重置时间」→ gswap 分组结构。"""
+    groups: dict[str, dict[str, Any]] = {}
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3 or parts[1] not in AGY_CLI_WINDOWS:
+            continue
+        value = parts[2].strip()
+        reset = parts[3].strip() if len(parts) > 3 else ""
+        win = (_quota_window(float(value.rstrip("%")), reset) if value.endswith("%")
+               else _quota_window(None, reset, disabled=True))
+        groups.setdefault(parts[0], {"name": parts[0], "windows": {}})["windows"][AGY_CLI_WINDOWS[parts[1]]] = win
+    return list(groups.values())
+
+
+def summary_quota_groups(quota_raw: dict[str, Any]) -> list[dict[str, Any]]:
+    groups: list[dict[str, Any]] = []
     for g in quota_raw.get("groups") or []:
         buckets = g.get("buckets") or []
         if not buckets:
@@ -754,22 +758,124 @@ def fetch_quota_summary(
         name = g.get("displayName") or buckets[0].get("displayName") or "Models"
         windows: dict[str, Any] = {}
         for b in buckets:
-            win = b.get("window") or "unknown"
             rem = b.get("remainingFraction")
-            rem_pct = round(float(rem) * 100.0, 1) if rem is not None else 0.0
-            windows[win] = {
-                "remaining_fraction": float(rem) if rem is not None else 0.0,
-                "remaining_percent": rem_pct,
-                "used_percent": round(100.0 - rem_pct, 1),
-                "reset_time": b.get("resetTime") or "",
-            }
+            windows[b.get("window") or "unknown"] = _quota_window(
+                float(rem) * 100.0 if rem is not None else None, b.get("resetTime") or "")
         groups.append({"name": name, "windows": windows})
+    return groups
 
-    return updated, {
-        "tier": tier,
-        "project": proj or "",
-        "groups": groups,
-    }
+
+def agy_bin_path() -> str | None:
+    env = os.environ.get("AGY_BIN")
+    if env:
+        return env if Path(env).exists() else None
+    found = shutil.which("agy") or str(Path.home() / ".local" / "bin" / "agy")
+    return found if Path(found).exists() else None
+
+
+def agy_cli_quota_groups(doc: dict[str, Any], home: Path | None = None, timeout: int = 60) -> list[dict[str, Any]]:
+    """把该槽位凭据写进临时 HOME（屏蔽系统钥匙串）后跑 `agy -p /quota`。
+
+    不写真实 ~/.gemini、不改 keyring、不切换当前账号；临时目录用完即删。
+    """
+    binary = agy_bin_path()
+    if not binary:
+        raise AgySwapError(_t("未找到 agy CLI", "agy CLI not found", home=home))
+    payload = clean_cli_token_payload(doc, home=home)
+    with tempfile.TemporaryDirectory(prefix="gswap-quota-") as tmp:
+        fake = Path(tmp)
+        for path in (cli_token_path(fake), standalone_token_path(fake)):
+            atomic_write_json(path, payload, mode=0o600)
+        touch_marker(cli_marker_path(fake))
+        touch_marker(standalone_marker_path(fake))
+        env = {k: v for k, v in os.environ.items() if k != "DBUS_SESSION_BUS_ADDRESS"}
+        env["HOME"] = str(fake)
+        env.pop("USERPROFILE", None)
+        try:
+            proc = subprocess.run([binary, "-p", "/quota"], capture_output=True, text=True,
+                                  timeout=timeout, cwd=str(fake), env=env)
+        except subprocess.TimeoutExpired as exc:
+            raise AgySwapError(f"agy /quota timeout {timeout}s") from exc
+    if proc.returncode:
+        raise AgySwapError(f"agy /quota rc={proc.returncode}: {(proc.stderr or proc.stdout).strip()[-200:]}")
+    groups = parse_agy_cli_quota(proc.stdout)
+    if not groups:
+        raise AgySwapError(_t("agy /quota 未返回可识别的额度", "agy /quota returned no recognizable quota", home=home))
+    return groups
+
+
+def gemini_headroom(quota: dict[str, Any] | None) -> float | None:
+    """Gemini 可用余量＝周与 5h 剩余的较小值；未知返回 None（不当 0，也不当满）。"""
+    wins = _gemini_windows(quota)
+    vals = [w.get("remaining_percent") for w in wins.values() if not w.get("disabled")]
+    vals = [v for v in vals if isinstance(v, (int, float))]
+    return min(vals) if vals else None
+
+
+def _gemini_windows(quota: dict[str, Any] | None) -> dict[str, Any]:
+    for g in (quota or {}).get("groups") or []:
+        if "gemini" in str(g.get("name") or "").lower():
+            return g.get("windows") or {}
+    return {}
+
+
+BUSY_FORCE_BELOW_PCT = 20.0   # 有后台 agy 任务时，当前号周剩余低于此值也强制换号
+
+
+def quota_rule():
+    """The two-phase quota rule (see quota_recommend.py)."""
+    import quota_recommend
+    return quota_recommend
+
+
+def _epoch(iso: str | None) -> float | None:
+    if not iso:
+        return None
+    try:
+        return dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _rule_account(row: dict[str, Any]) -> dict[str, Any]:
+    """gswap 行 → 正本的账号形状。"""
+    windows = []
+    for name, seconds in (("weekly", 604800), ("5h", 18000)):
+        w = _gemini_windows(row.get("quota")).get(name) or {}
+        rem = w.get("remaining_percent")
+        if w.get("disabled") or not isinstance(rem, (int, float)):
+            continue
+        windows.append({"label": "Gemini", "seconds": seconds, "used_percent": 100.0 - float(rem),
+                        "reset_at": _epoch(w.get("reset_time"))})
+    return {"provider": "gemini-agy", "windows": windows, "active": bool(row.get("active"))}
+
+
+def best_slot(rows: list[dict[str, Any]], now: dt.datetime | None = None) -> dict[str, Any] | None:
+    """按正本选号；单个可用账号也返回（gswap 需要显示当前号的状态）。"""
+    rule = quota_rule()
+    if rule is None:
+        return None
+    ts = (now or dt.datetime.now(dt.timezone.utc)).timestamp()
+    pairs = [(_rule_account(r), r) for r in rows]
+    for acct, r in pairs:
+        r["score"] = rule.score(acct, ts)
+    chosen = rule.recommend([a for a, _ in pairs], ts, minimum=1)
+    return next((r for a, r in pairs if a is chosen), None)
+
+
+def score_reason(r: dict[str, Any], home: Path | None = None) -> str:
+    sc = r.get("score") or {}
+    if not sc:
+        return ""
+    week = sc.get("week_remaining")
+    phase_zh = {"expiring": "24h 内重置先用", "high": "先用高余额（≥30%）", "low": "最后一段按重置节奏",
+                "blocked": "暂不可用"}.get(sc.get("stage"), "")
+    phase_en = {"expiring": "expiring within 24h", "high": "draining high balance (>=30%)",
+                "low": "last stretch by reset pace", "blocked": "unavailable"}.get(sc.get("stage"), "")
+    return _t(
+        f"{phase_zh}：周剩余 {week:.0f}%、{sc['days_to_reset']:.1f} 天后重置，约 {sc['rate']:.1f}%/天" + ("" if sc["usable"] else "；5h 暂不可用"),
+        f"{phase_en}: weekly {week:.0f}% left, resets in {sc['days_to_reset']:.1f}d, ~{sc['rate']:.1f}%/day" + ("" if sc["usable"] else "; 5h exhausted"),
+        home=home) if week is not None else ""
 
 
 # ---------------------------------------------------------------------------
@@ -860,14 +966,122 @@ def sync_live_stores(doc: dict[str, Any], home: Path | None = None) -> dict[str,
     }
 
 
+def _load_agy_pool(home: Path | None = None):
+    """Return (module, cfg_path, state_path, pin_path) when isolated agy-pool direct mode is enabled."""
+    if os.environ.get("AGY_POOL_MODE", "").strip().lower() in ("legacy", "off", "disabled"):
+        return None
+    base = home or Path.home()
+    env_cfg = os.environ.get("AGY_POOL_CONFIG") if home is None else None
+    cfg_path = Path(env_cfg).expanduser() if env_cfg else (base / ".config" / "agy-pool" / "config.json")
+    if not cfg_path.is_file():
+        return None
+    tool = os.environ.get("AGY_POOL_TOOL")
+    pool_py = Path(tool).expanduser() if tool else None
+    if not pool_py or not pool_py.is_file():
+        return None
+    try:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("gswap_agy_direct_pool", pool_py)
+        if not spec or not spec.loader:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        if not mod.is_direct_enabled(path=cfg_path):
+            return None
+        st_path = Path(os.environ["AGY_POOL_STATE"]).expanduser() if (home is None and os.environ.get("AGY_POOL_STATE")) else (base / ".local" / "state" / "agy-pool" / "active.json")
+        p_path = Path(os.environ["AGY_POOL_PIN"]).expanduser() if (home is None and os.environ.get("AGY_POOL_PIN")) else (base / ".local" / "state" / "agy-pool" / "pin.json")
+        return mod, cfg_path, st_path, p_path
+    except Exception:
+        return None
+
+
+def _agy_pool_active_email(home: Path | None = None) -> tuple[str | None, bool]:
+    """Return (email, is_manual_pin) from agy-pool when enabled, else (None, False)."""
+    loaded = _load_agy_pool(home)
+    if not loaded:
+        return None, False
+    mod, cfg_path, st_path, p_path = loaded
+    try:
+        pin = mod.read_pin(p_path)
+        if pin and pin.get("email"):
+            return str(pin["email"]).strip().lower(), True
+        st = mod.load_json(st_path, {})
+        if isinstance(st, dict) and st.get("email"):
+            return str(st["email"]).strip().lower(), False
+        sel = mod.select_account(cfg_path=cfg_path, st_path=st_path, p_path=p_path, persist=False)
+        if sel and sel.get("email"):
+            return str(sel["email"]).strip().lower(), False
+    except Exception:
+        pass
+    return None, False
+
+
+def _agy_pool_pin(home: Path | None = None) -> dict[str, Any] | None:
+    """The live manual pin, or None when interactive agy is auto-balanced."""
+    loaded = _load_agy_pool(home)
+    if not loaded:
+        return None
+    mod, _, _, p_path = loaded
+    try:
+        return mod.read_pin(p_path)
+    except Exception:
+        return None
+
+
+def _pin_note(pinned: bool, home: Path | None = None) -> str:
+    if not pinned:
+        return ""
+    return _t("（锁定 24 小时后自动恢复；想提前恢复，在 gswap 菜单选「自动选号」）",
+              " (pinned for 24h; pick Auto in the gswap menu to unpin sooner)", home=home)
+
+
+def _sync_agy_pool_pin(email: str, home: Path | None = None, **pin_kwargs: Any) -> dict[str, Any] | None:
+    loaded = _load_agy_pool(home)
+    if not loaded:
+        return None
+    mod, cfg_path, _, p_path = loaded
+    try:
+        return mod.set_pin(email, cfg_path=cfg_path, p_path=p_path, source="gswap", **pin_kwargs)
+    except Exception:
+        return None
+
+
+def _join_agy_pool(email: str, name: str, home: Path | None = None, reseed: bool = False) -> None:
+    """Make a logged-in account selectable by the pool (auto mode and the menu)."""
+    loaded = _load_agy_pool(home)
+    if not loaded:
+        return
+    mod, cfg_path, _, _ = loaded
+    if mod.add_account(name, email, cfg_path=cfg_path, home=home, reseed=reseed):
+        print(_t(f"✓ {email} 已加入自动选号", f"✓ {email} joined auto-select", home=home))
+
+
+def _clear_agy_pool_pin(home: Path | None = None) -> bool:
+    loaded = _load_agy_pool(home)
+    if not loaded:
+        return False
+    mod, _, _, p_path = loaded
+    try:
+        return bool(mod.clear_pin(p_path))
+    except Exception:
+        return False
+
+
 def detect_active_slot(seq: dict[str, Any], home: Path | None = None) -> str | None:
-    """Match live CLI token against managed slots by refresh_token or access token."""
+    """Match active AGY slot: prefer agy-pool interactive state when direct pool is enabled, else live CLI token."""
+    accounts = seq.get("accounts") or {}
+    pool_email, _ = _agy_pool_active_email(home)
+    if pool_email:
+        for num_str, meta in accounts.items():
+            if str(meta.get("email") or "").strip().lower() == pool_email:
+                return str(num_str)
+
     live = read_live_cli_token(home)
     if not live:
         active = seq.get("activeAccountNumber")
-        return str(active) if active is not None and str(active) in (seq.get("accounts") or {}) else None
+        return str(active) if active is not None and str(active) in accounts else None
 
-    accounts = seq.get("accounts") or {}
     for num_str, meta in accounts.items():
         email = meta.get("email") or ""
         try:
@@ -969,8 +1183,8 @@ def resolve_target_slot(seq: dict[str, Any], target: str | None, home: Path | No
     if not order:
         raise AgySwapError(
             _t(
-                "尚未添加任何 Antigravity 账号，请先运行 `gswap add --discover` 或 `gswap login <acct> agy`。",
-                "No Antigravity accounts configured yet. Run `gswap add --discover` or `gswap login <acct> agy` first.",
+                "尚未添加任何 Antigravity 账号，请在 gswap 菜单「添加 / 登录账号」添加。",
+                "No Antigravity accounts configured yet. Add one in the gswap menu: Add / login account.",
                 home=home,
             )
         )
@@ -1039,12 +1253,16 @@ def switch_to(target: str | None = None, home: Path | None = None) -> dict[str, 
     sync_info = sync_live_stores(doc, home=home)
     seq["activeAccountNumber"] = target_num
     save_sequence(seq, home=home)
+    pool_pin = _sync_agy_pool_pin(email, home=home)
     out = {
         "slot": target_num,
         "email": email,
         "alias": meta.get("alias") or email.split("@")[0],
         **sync_info,
     }
+    if pool_pin:
+        out["agy_pool_pinned"] = True
+        out["agy_pool_gemini_dir"] = pool_pin.get("gemini_dir")
     if refresh_warning:
         out["refresh_warning"] = refresh_warning
     return out
@@ -1080,6 +1298,16 @@ def collect_status(include_quota: bool = True, home: Path | None = None) -> dict
     order = [int(x) for x in (seq.get("sequence") or []) if str(x) in accounts]
     rows: list[dict[str, Any]] = []
 
+    def fetch(num: int, email: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        doc = load_slot_token(num, email, home=home)
+        refreshed, quota = fetch_quota_summary(doc, home=home)
+        return doc, refreshed, quota
+
+    futures: dict[int, Any] = {}
+    pool = ThreadPoolExecutor(max_workers=4) if include_quota and order else None
+    for num in order:
+        if pool:   # 各槽位并发查（每个槽位一次隔离 agy /quota，约数秒）
+            futures[num] = pool.submit(fetch, num, accounts[str(num)]["email"])
     for num in order:
         num_str = str(num)
         meta = accounts[num_str]
@@ -1092,54 +1320,55 @@ def collect_status(include_quota: bool = True, home: Path | None = None) -> dict
             "active": is_active,
             "added": meta.get("added"),
         }
-        if include_quota:
+        if num in futures:
             try:
-                doc = load_slot_token(num, email, home=home)
-                refreshed, quota = fetch_quota_summary(doc, home=home)
+                doc, refreshed, quota = futures[num].result()
                 if refreshed.get("token") != doc.get("token") or refreshed.get("expiry") != doc.get("expiry"):
                     save_slot_token(num, email, refreshed, home=home)
                     if is_active:
                         sync_live_stores(refreshed, home=home)
                 row["quota"] = quota
+                row["gemini_headroom"] = gemini_headroom(quota)
             except Exception as exc:
                 row["quota_error"] = str(exc)
         rows.append(row)
+    if pool:
+        pool.shutdown(wait=True)
 
+    best = best_slot(rows) if include_quota else None
     return {
         "active_slot": int(active_str) if active_str and active_str.isdigit() else None,
+        "recommended_slot": best["slot"] if best else None,
         "accounts": rows,
     }
 
 
-def _print_agy_quota_groups(groups: list[dict[str, Any]], home: Path | None = None) -> None:
+def _fmt_window(w: dict[str, Any] | None, label: str, home: Path | None = None, with_reset: bool = False) -> str:
+    zh = get_lang(home) == "zh"
+    if not w:
+        return f"{label} —"
+    if w.get("disabled") or w.get("remaining_percent") is None:
+        return f"{label.strip()} " + ("停用" if zh else "disabled")
+    text = (f"{label}剩余 {w['remaining_percent']:5.1f}%" if zh else f"{label} {w['remaining_percent']:5.1f}% left")
+    if with_reset and w.get("reset_time"):
+        rst = format_reset_local(w["reset_time"], home=home)
+        text += f" (重置 {rst})" if zh else f" (resets {rst})"
+    return text
+
+
+def _print_agy_quota_groups(groups: list[dict[str, Any]], home: Path | None = None,
+                            gemini_error: str | None = None) -> None:
     zh = get_lang(home) == "zh"
     for g in groups:
         wins = g.get("windows") or {}
-        if "current" in wins and "weekly" not in wins:
-            wc = wins["current"]
-            rst = format_reset_local(wc.get("reset_time", ""), home=home)
-            if zh:
-                print(f"      - {g['name']:<22}: 剩余 {wc.get('remaining_percent', 0):5.1f}% (重置 {rst})")
-            else:
-                print(f"      - {g['name']:<22}: {wc.get('remaining_percent', 0):5.1f}% left (resets {rst})")
+        if "current" in wins and "weekly" not in wins:   # 旧 JSON 兼容
+            print(f"      - {g['name']:<22}: {_fmt_window(wins['current'], '', home=home, with_reset=True).strip()}")
             continue
-        w5 = wins.get("5h") or {}
-        ww = wins.get("weekly") or {}
-        if zh:
-            s5 = f"5h 剩余 {w5.get('remaining_percent', 0):5.1f}%" if w5 else "5h —"
-            sw = (
-                f"周剩余 {ww.get('remaining_percent', 0):5.1f}% (重置 {format_reset_local(ww.get('reset_time', ''), home=home)})"
-                if ww
-                else "周 —"
-            )
-        else:
-            s5 = f"5h {w5.get('remaining_percent', 0):5.1f}% left" if w5 else "5h —"
-            sw = (
-                f"weekly {ww.get('remaining_percent', 0):5.1f}% left (resets {format_reset_local(ww.get('reset_time', ''), home=home)})"
-                if ww
-                else "weekly —"
-            )
+        s5 = _fmt_window(wins.get("5h"), "5h " if zh else "5h", home=home)
+        sw = _fmt_window(wins.get("weekly"), "周" if zh else "weekly", home=home, with_reset=True)
         print(f"      - {g['name']:<22}: {s5:<18} | {sw}")
+    if gemini_error:
+        print(f"      - {'Gemini Models':<22}: {gemini_error}")
 
 
 def print_status_table(status_data: dict[str, Any], include_quota: bool = True, home: Path | None = None) -> None:
@@ -1147,17 +1376,19 @@ def print_status_table(status_data: dict[str, Any], include_quota: bool = True, 
     if not rows:
         print(
             _t(
-                "尚未配置任何 Antigravity 账号。运行 `gswap add --discover` 或 `gswap login <acct> agy` 添加。",
-                "No Antigravity accounts configured. Run `gswap add --discover` or `gswap login <acct> agy` to add one.",
+                "尚未配置任何 Antigravity 账号。请在 gswap 菜单「添加 / 登录账号」添加。",
+                "No Antigravity accounts configured. Add one in the gswap menu: Add / login account.",
                 home=home,
             )
         )
         return
 
     active_tag = _t(" [当前激活]", " [ACTIVE]", home=home)
+    best_tag = _t(" [推荐：按两段式最该先用，可 `gswap best`]", " [RECOMMENDED by two-phase rule, `gswap best`]", home=home)
+    recommended = status_data.get("recommended_slot")
     for row in rows:
         mark = "*" if row["active"] else " "
-        state_lbl = active_tag if row["active"] else ""
+        state_lbl = (active_tag if row["active"] else "") + (best_tag if recommended == row["slot"] and not row["active"] else "")
         quota = row.get("quota") or {}
         tier_lbl = f" · {quota['tier']}" if quota.get("tier") else ""
         print(f"{mark} [{row['slot']}] {row['email']} ({row['alias']}){tier_lbl}{state_lbl}")
@@ -1172,7 +1403,7 @@ def print_status_table(status_data: dict[str, Any], include_quota: bool = True, 
                 )
             )
             continue
-        _print_agy_quota_groups(quota.get("groups") or [], home=home)
+        _print_agy_quota_groups(quota.get("groups") or [], home=home, gemini_error=quota.get("gemini_error"))
 
 
 def remove_slot(target: str, home: Path | None = None) -> dict[str, Any]:
@@ -1581,7 +1812,7 @@ def login_service(aid: str, svc: str, home: Path | None = None) -> int:
                 file=sys.stderr,
             )
             return 1
-        logged_email = resolve_email(live_doc, home=home).strip().lower()
+        logged_email = resolve_token_and_email(live_doc, home=home)[1].strip().lower()
         expected_email = str(a.get("email") or "").strip().lower()
         if expected_email and logged_email != expected_email:
             if prev_doc:
@@ -1596,6 +1827,7 @@ def login_service(aid: str, svc: str, home: Path | None = None) -> int:
             )
             return 1
         num, email, _ = upsert_account(live_doc, alias=canonical_id, make_active=True, home=home)
+        _join_agy_pool(email, canonical_id, home=home, reseed=True)
         doc = load_slot_token(num, email, home=home)
         sync_live_stores(doc, home=home)
         load_gacct_registry(home, sync_back=True)
@@ -1648,28 +1880,6 @@ def sync_trainpool(home: Path | None = None) -> int:
             home=home,
         )
     )
-    return 0
-
-
-def print_gacct_list(home: Path | None = None) -> int:
-    accounts = load_gacct_registry(home, sync_back=False)
-    seq = load_sequence(home)
-    active_slot = detect_active_slot(seq, home=home)
-    active_gcloud = detect_active_gcloud_config(accounts, home=home)
-
-    for a in accounts:
-        wired = " ".join(s for s in ("colab", "drive", "gcloud", "agy") if a.get(s)) or "-"
-        tags: list[str] = []
-        if (a.get("colab") or {}).get("train_pool"):
-            tags.append("[train-pool]")
-        agy_slot = (a.get("agy") or {}).get("slot")
-        if agy_slot is not None and str(agy_slot) == str(active_slot):
-            tags.append("[active:agy]")
-        gcfg = (a.get("gcloud") or {}).get("configuration")
-        if gcfg and gcfg == active_gcloud:
-            tags.append("[active:gcloud]")
-        tag_str = (" " + " ".join(tags)) if tags else ""
-        print(f"{a['id']:<10} {a['email']:<26} {wired}{tag_str}")
     return 0
 
 
@@ -1763,6 +1973,7 @@ def print_unified_status(
                         if is_agy_active:
                             sync_live_stores(refreshed, home=home)
                     row_info["agy_quota"] = qsummary
+                    row_info["gemini_headroom"] = gemini_headroom(qsummary)
                 except Exception as exc:
                     row_info["agy_quota_error"] = str(exc)
 
@@ -1826,10 +2037,144 @@ def print_unified_status(
                     )
                 )
             elif row_info.get("agy_quota"):
-                _print_agy_quota_groups(row_info["agy_quota"].get("groups") or [], home=home)
+                _print_agy_quota_groups(row_info["agy_quota"].get("groups") or [], home=home,
+                                        gemini_error=row_info["agy_quota"].get("gemini_error"))
 
+    agy_rows = [dict(r, slot=r["index"], active=r["active_agy"], quota=r.get("agy_quota"))
+                for r in out_rows if r.get("agy_quota")]
+    best = best_slot(agy_rows) if include_quota else None
     if as_json:
-        print(json.dumps({"accounts": out_rows}, ensure_ascii=False, indent=2))
+        print(json.dumps({"accounts": out_rows, "recommended_agy_email": best["email"] if best else None},
+                         ensure_ascii=False, indent=2))
+    elif best and not best["active"]:
+        print(_t(
+            f"→ 推荐 AGY 账号：{best['email']}（{score_reason(best, home)}）；在 gswap 菜单选「切到推荐账号」切换",
+            f"→ Recommended AGY account: {best['email']} ({score_reason(best, home)}); pick it in the gswap menu to switch",
+            home=home))
+    return 0
+
+
+def busy_agy_tasks(home: Path | None = None) -> list[str]:
+    """Background agy runs (headless stream-json / -p, quota probes excluded); interactive sessions do not count."""
+    busy: list[str] = []
+    try:
+        out = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ["ps 不可用"]
+    for line in out.splitlines():
+        pid, _, args = line.strip().partition(" ")
+        if "/agy" not in args.split(" ", 1)[0] and not args.startswith("agy "):
+            continue
+        if "/quota" in args:
+            continue
+        if "stream-json" in args or " -p " in f" {args} " or " --print" in args:
+            busy.append(f"agy pid {pid}")
+    return busy
+
+
+def auto_switch(home: Path | None = None, as_json: bool = False, dry_run: bool = False) -> int:
+    """定时器入口：没有后台 agy 任务时按两段式换到最该用的槽位；忙时跳过，下轮再看（当前号周剩余 <20% 例外：照换）。"""
+    log = swap_dir(home) / "auto.jsonl"
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    busy = busy_agy_tasks(home)
+    forced = False
+    if busy:
+        # Under constant background load the active account could drain completely, so below the threshold
+        # switch anyway: running agy processes keep their in-memory token.
+        data = collect_status(include_quota=True, home=home)
+        rows = data.get("accounts") or []
+        active = next((r for r in rows if r.get("active")), None)
+        week = (_gemini_windows((active or {}).get("quota")).get("weekly") or {}).get("remaining_percent")
+        best = best_slot(rows) if isinstance(week, (int, float)) and week < BUSY_FORCE_BELOW_PCT else None
+        forced = bool(best and not best.get("active") and (best.get("score") or {}).get("stage") != "blocked")
+        if not forced:
+            rec = {"at": stamp, "action": "skip_busy", "busy": busy[:5], "active_week": week}
+    if not busy or forced:
+        if not busy:
+            data = collect_status(include_quota=True, home=home)
+        rows = data.get("accounts") or []
+        best = best_slot(rows)
+        active = next((r for r in rows if r.get("active")), None)
+        if not best:
+            rec = {"at": stamp, "action": "no_quota"}
+        elif best.get("active"):
+            rec = {"at": stamp, "action": "keep", "email": best["email"], "reason": score_reason(best, home)}
+        elif dry_run:
+            rec = {"at": stamp, "action": "would_switch", "from": (active or {}).get("email"),
+                   "to": best["email"], "reason": score_reason(best, home)}
+        else:
+            _, had_pin = _agy_pool_active_email(home=home)
+            res = switch_to(str(best["slot"]), home=home)
+            if not had_pin:
+                _clear_agy_pool_pin(home=home)
+            rec = {"at": stamp, "action": "switched", "from": (active or {}).get("email"),
+                   "to": res["email"], "reason": score_reason(best, home)}
+            if forced:
+                rec["forced_busy"] = busy[:5]
+    if not dry_run:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    print(json.dumps(rec, ensure_ascii=False) if as_json else
+          {"skip_busy": _t("跳过：有后台 agy 任务在跑", "skipped: background agy work running", home=home),
+           "no_quota": _t("没有槽位读到可用额度，未切换", "no slot has usable quota", home=home),
+           "keep": _t(f"保持 {rec.get('email')}（{rec.get('reason')}）", f"keeping {rec.get('email')} ({rec.get('reason')})", home=home),
+           "would_switch": _t(f"会切换 {rec.get('from')} → {rec.get('to')}（{rec.get('reason')}）", f"would switch {rec.get('from')} -> {rec.get('to')}", home=home),
+           "switched": _t(f"✓ 已切换 {rec.get('from')} → {rec.get('to')}（{rec.get('reason')}）", f"switched {rec.get('from')} -> {rec.get('to')}", home=home),
+           }[rec["action"]])
+    return 0
+
+
+def switch_best(home: Path | None = None, as_json: bool = False) -> int:
+    """切到 Gemini 余量最高的 AGY 槽位并解除交互手动 pin，恢复自动均衡。"""
+    unpinned = _clear_agy_pool_pin(home=home)
+    data = collect_status(include_quota=True, home=home)
+    best = best_slot(data.get("accounts") or [])
+    if not best:
+        msg = _t("没有槽位读到 Gemini 额度，未切换", "No slot returned Gemini quota; not switching", home=home)
+        print(json.dumps({"ok": False, "error": msg, "unpinned": unpinned}, ensure_ascii=False) if as_json else f"✗ {msg}",
+              file=sys.stdout if as_json else sys.stderr)
+        return 1
+    unpin_note = (
+        _t("；已解除手动锁定，交互 agy 恢复自动均衡", "; cleared manual pin, interactive agy back to auto-balance", home=home)
+        if unpinned
+        else ""
+    )
+    live_doc = read_live_cli_token(home)
+    live_email = str((live_doc or {}).get("email") or "").strip().lower()
+    legacy_aligned = (not live_email) or (live_email == str(best["email"]).strip().lower())
+    if best["active"] and legacy_aligned:
+        res = {"ok": True, "switched": False, "unpinned": unpinned, "slot": best["slot"], "email": best["email"], "score": best.get("score")}
+        print(json.dumps(res, ensure_ascii=False) if as_json else _t(
+            f"✓ 保持当前账号 [{best['slot']}] {best['email']}（{score_reason(best, home)}），其他账号没有明显更该先用{unpin_note}",
+            f"✓ Keeping [{best['slot']}] {best['email']} ({score_reason(best, home)}); no other slot is clearly better{unpin_note}",
+            home=home))
+        return 0
+    res = switch_to(str(best["slot"]), home=home)
+    _clear_agy_pool_pin(home=home)
+    res.update(ok=True, switched=True, unpinned=unpinned, score=best.get("score"))
+    print(json.dumps(res, ensure_ascii=False) if as_json else _t(
+        f"✓ 已切换 Antigravity CLI 账号 → [{res['slot']}] {res['email']}（{score_reason(best, home)}）{unpin_note}",
+        f"✓ Switched Antigravity CLI account → [{res['slot']}] {res['email']} ({score_reason(best, home)}){unpin_note}",
+        home=home))
+    return 0
+
+
+def resume_auto(home: Path | None = None) -> int:
+    """Menu "Auto": clear the pin; the 10-minute Hub sync moves the Hub token once the Hub is idle.
+
+    `switch_best` rewrites that token at once, which can cancel a running Hub conversation.
+    """
+    loaded = _load_agy_pool(home)
+    if not loaded:
+        return switch_best(home=home)
+    mod, cfg_path, st_path, p_path = loaded
+    mod.clear_pin(p_path)
+    sel = mod.select_account(cfg_path=cfg_path, st_path=st_path, p_path=p_path)
+    if not sel:
+        raise AgySwapError(_t("已恢复自动选号，但没有可用的 AGY 账号", "Auto is on, but no AGY account is usable", home=home))
+    print(_t(f"✓ 已恢复自动选号，新开的 agy 会用 {sel['email']}（{sel['reason']}）",
+             f"✓ Auto is on; new agy sessions use {sel['email']} ({sel['reason']})", home=home))
     return 0
 
 
@@ -1855,10 +2200,11 @@ def use_unified_account(target: str | None = None, service: str = "all", home: P
         res = switch_to(None, home=home)
         if res.get("refresh_warning"):
             print(f"! {res['refresh_warning']}", file=sys.stderr)
+        pin_note = _pin_note(bool(res.get("agy_pool_pinned")), home)
         print(
             _t(
-                f"✓ 已切换 Antigravity CLI 账号 → [{res['slot']}] {res['email']} ({res['alias']})",
-                f"✓ Switched Antigravity CLI account → [{res['slot']}] {res['email']} ({res['alias']})",
+                f"✓ 已切换 Antigravity CLI 账号 → [{res['slot']}] {res['email']} ({res['alias']}){pin_note}",
+                f"✓ Switched Antigravity CLI account → [{res['slot']}] {res['email']} ({res['alias']}){pin_note}",
                 home=home,
             )
         )
@@ -1878,10 +2224,11 @@ def use_unified_account(target: str | None = None, service: str = "all", home: P
         res = switch_to(target, home=home)
         if res.get("refresh_warning"):
             print(f"! {res['refresh_warning']}", file=sys.stderr)
+        pin_note = _pin_note(bool(res.get("agy_pool_pinned")), home)
         print(
             _t(
-                f"✓ 已切换 Antigravity CLI 账号 → [{res['slot']}] {res['email']} ({res['alias']})",
-                f"✓ Switched Antigravity CLI account → [{res['slot']}] {res['email']} ({res['alias']})",
+                f"✓ 已切换 Antigravity CLI 账号 → [{res['slot']}] {res['email']} ({res['alias']}){pin_note}",
+                f"✓ Switched Antigravity CLI account → [{res['slot']}] {res['email']} ({res['alias']}){pin_note}",
                 home=home,
             )
         )
@@ -1890,12 +2237,14 @@ def use_unified_account(target: str | None = None, service: str = "all", home: P
     aid = acct.get("id") or acct["email"]
     email = acct["email"]
     switched: list[str] = []
+    pool_pinned = False
 
     if service in ("all", "agy"):
         if acct.get("agy"):
             res = switch_to(email, home=home)
             if res.get("refresh_warning"):
                 print(f"! {res['refresh_warning']}", file=sys.stderr)
+            pool_pinned = bool(res.get("agy_pool_pinned"))
             switched.append(f"agy(slot#{res['slot']})")
         elif service == "agy":
             print(
@@ -1933,10 +2282,11 @@ def use_unified_account(target: str | None = None, service: str = "all", home: P
         )
         return 1
 
+    pin_note = _pin_note(bool(pool_pinned), home)
     print(
         _t(
-            f"✓ 已切换当前 Google 账号 → {aid} ({email}) [{' + '.join(switched)}]",
-            f"✓ Switched active Google account → {aid} ({email}) [{' + '.join(switched)}]",
+            f"✓ 已切换当前 Google 账号 → {aid} ({email}) [{' + '.join(switched)}]{pin_note}",
+            f"✓ Switched active Google account → {aid} ({email}) [{' + '.join(switched)}]{pin_note}",
             home=home,
         )
     )
@@ -2150,86 +2500,55 @@ def interactive_menu(home: Path | None = None) -> int:
         else:
             print("│  gswap — Google Multi-Account Center (AGY · Colab · Drive · GCloud)      │")
         print("╰──────────────────────────────────────────────────────────────────────────╯")
-        print_unified_status(include_quota=False, home=home)
-
         seq = load_sequence(home)
+        save_current_live_to_slot(seq, home=home)
         active_slot = detect_active_slot(seq, home=home)
         seq_accounts = seq.get("accounts") or {}
         order = [int(x) for x in (seq.get("sequence") or []) if str(x) in seq_accounts]
-        next_hint = ""
-        if len(order) >= 2:
-            cur_idx = order.index(int(active_slot)) if (active_slot and int(active_slot) in order) else 0
-            nxt_slot = order[(cur_idx + 1) % len(order)]
-            cur_email = seq_accounts.get(str(order[cur_idx]), {}).get("email", "")
-            nxt_email = seq_accounts.get(str(nxt_slot), {}).get("email", "")
-            next_hint = f" ({cur_email} → {nxt_email})"
-
-        choice = select_from_menu(
-            _t("请选择操作:", "Select an action:", home=home),
-            [
-                (
-                    "1",
-                    _t(
-                        f"⚡ 快速轮换下一个 AGY 账号{next_hint}",
-                        f"⚡ Rotate to next AGY account{next_hint}",
-                        home=home,
-                    ),
-                ),
-                (
-                    "2",
-                    _t(
-                        "🔀 指定切换账号 (AGY / GCloud 全局默认账号)",
-                        "🔀 Switch active account (AGY / GCloud default)",
-                        home=home,
-                    ),
-                ),
-                (
-                    "3",
-                    _t(
-                        "📊 查看实时额度与算力看板 (AGY 5h/周限 + Colab CU)",
-                        "📊 Inspect real-time quotas & compute (AGY 5h/weekly + Colab CU)",
-                        home=home,
-                    ),
-                ),
-                (
-                    "4",
-                    _t(
-                        "🚀 Colab 算力与 GPU 会话查询 (usage / sessions)",
-                        "🚀 Colab compute & GPU sessions (usage / sessions)",
-                        home=home,
-                    ),
-                ),
-                (
-                    "5",
-                    _t(
-                        "🔑 账号登录 / 绑定新服务 (agy · colab · drive · gcloud)",
-                        "🔑 Login / wire service (agy · colab · drive · gcloud)",
-                        home=home,
-                    ),
-                ),
-                (
-                    "6",
-                    _t(
-                        "🔄 同步 Colab 训练池配置 (sync-trainpool)",
-                        "🔄 Sync Colab train-pool registry (sync-trainpool)",
-                        home=home,
-                    ),
-                ),
-                (
-                    "l",
-                    _t(
-                        "🌐 语言 / Language: 简体中文 (切换为 English)",
-                        "🌐 Language / 语言: English (Switch to 简体中文)",
-                        home=home,
-                    ),
-                ),
-                ("q", _t("退出 (Quit)", "Quit", home=home)),
-            ],
-            home=home,
-        )
-
+        pooled = _load_agy_pool(home) is not None  # pins and auto mode need the pool; without it a switch just sticks
+        pin = _agy_pool_pin(home)
+        if pin:
+            until = str(pin.get("expires_at") or "")[5:16].replace("T", " ")
+            pin_lbl = _t(f"到 {until}", f"until {until}", home=home) if until else _t("长期", "no expiry", home=home)
+            auto_label = _t(f"🤖 恢复自动选号（现锁定 {pin.get('email')}，{pin_lbl}）",
+                            f"🤖 Back to auto (pinned to {pin.get('email')}, {pin_lbl})", home=home)
+        else:
+            auto_label = (_t("🤖 自动选号", "🤖 Auto-select account", home=home) if pooled
+                          else _t("🤖 切到推荐账号（按额度）", "🤖 Switch to the recommended account (by quota)", home=home))
+        slots = [(str(n), str(seq_accounts[str(n)].get("email") or "")) for n in order]
+        options = [("a", auto_label)]
+        for num, email in slots:
+            cur = _t("  ← 当前", "  ← current", home=home) if num == active_slot else ""
+            ttl = _t("（24 小时）", " (24h)", home=home) if pooled else ""
+            options.append((num, _t(f"🔀 切到 {email}{ttl}{cur}", f"🔀 Use {email}{ttl}{cur}", home=home)))
+        options += [
+            ("u", _t("📊 查看额度", "📊 Quotas", home=home)),
+            ("n", _t("➕ 添加 / 登录账号", "➕ Add / login account", home=home)),
+            ("m", _t("⚙️  更多功能", "⚙️  More", home=home)),
+            ("q", _t("退出", "Quit", home=home)),
+        ]
+        choice = select_from_menu(_t("请选择:", "Select:", home=home), options, home=home)
         if choice is None or choice == "q":
             return 0
+
+        if choice == "m":
+            pin_option = [("1", _t("📌 长期固定一个 AGY 账号（不自动恢复）", "📌 Pin an AGY account with no expiry", home=home))]
+            more = select_from_menu(
+                _t("更多功能:", "More:", home=home),
+                [
+                    *(pin_option if pooled else []),
+                    ("2", _t("☁️  切换 GCloud 默认账号", "☁️  Switch default GCloud account", home=home)),
+                    ("3", _t("🚀 Colab 算力与 GPU 会话", "🚀 Colab compute & GPU sessions", home=home)),
+                    ("4", _t("🗑  移除 AGY 账号", "🗑  Remove an AGY account", home=home)),
+                    ("5", _t("🔄 同步 Colab 训练池配置", "🔄 Sync Colab train-pool registry", home=home)),
+                    ("l", _t("🌐 切换为 English", "🌐 切换为简体中文", home=home)),
+                    ("b", _t("返回", "Back", home=home)),
+                ],
+                home=home,
+            )
+            choice = {"1": "pin", "2": "gcloud", "3": "colab", "4": "remove", "5": "trainpool", "l": "l"}.get(more or "")
+            if choice is None:
+                continue
 
         if choice == "l":
             new_lang = "en" if get_lang(home) == "zh" else "zh"
@@ -2238,79 +2557,72 @@ def interactive_menu(home: Path | None = None) -> int:
             except AgySwapError as exc:
                 print(f"✗ {exc}", file=sys.stderr)
                 continue
-            print(
-                _t(
-                    "✓ 界面语言已切换为: 简体中文 (zh)",
-                    "✓ Display language switched to: English (en)",
-                    home=home,
-                )
-            )
+            print(_t("✓ 界面语言已切换为简体中文", "✓ Display language switched to English", home=home))
             continue
 
-        if choice == "1":
+        if choice == "a":
             try:
-                use_unified_account(None, "agy", home=home)
+                resume_auto(home=home)
             except AgySwapError as exc:
                 print(f"✗ {exc}", file=sys.stderr)
             continue
 
-        if choice == "2":
-            accounts = load_gacct_registry(home, sync_back=False)
-            if not accounts:
-                print(_t("尚未配置任何 Google 账号。", "No Google accounts configured yet.", home=home))
-                continue
-            acct_opts: list[tuple[str, str]] = []
-            for idx, a in enumerate(accounts, start=1):
-                svcs = [s for s in ("agy", "gcloud") if a.get(s)]
-                svc_lbl = (
-                    " + ".join(svcs)
-                    if svcs
-                    else _t("无可切换全局服务", "no switchable global service", home=home)
-                )
-                tag_lbl = _t(f"[可切: {svc_lbl}]", f"[switchable: {svc_lbl}]", home=home)
-                acct_opts.append((str(idx), f"{a['id']:<10} {a['email']:<26} {tag_lbl}"))
-            acct_opts.append(("b", _t("返回上一级", "Back", home=home)))
+        if choice in dict(slots):
+            try:
+                use_unified_account(dict(slots)[choice], "agy", home=home)
+            except AgySwapError as exc:
+                print(f"✗ {exc}", file=sys.stderr)
+            continue
 
+        if choice in ("pin", "remove"):
+            title = (_t("选择要长期固定的账号:", "Select account to pin:", home=home) if choice == "pin"
+                     else _t("选择要移除的账号:", "Select account to remove:", home=home))
+            picked = select_from_menu(title, [*slots, ("b", _t("返回", "Back", home=home))], home=home)
+            email = dict(slots).get(picked or "")
+            if not email:
+                continue
+            try:
+                if choice == "pin":
+                    switch_to(email, home=home)
+                    if _sync_agy_pool_pin(email, home=home, ttl_hours=0):
+                        print(_t(f"✓ 已长期固定 {email}，选「自动选号」才会恢复",
+                                 f"✓ Pinned {email} until you pick Auto", home=home))
+                    else:
+                        print(_t(f"✓ 已切换到 {email}", f"✓ Switched to {email}", home=home))
+                    continue
+                sure = select_from_menu(
+                    _t(f"移除 {email}：删除 gswap 保存的登录凭据并退出自动选号，旧会话保留。确定吗？",
+                       f"Remove {email}: deletes the gswap credentials and leaves auto-select; old sessions stay. Continue?", home=home),
+                    [("b", _t("返回", "Back", home=home)), ("y", _t("确定移除", "Remove", home=home))],
+                    home=home,
+                )
+                if sure == "y":
+                    remove_slot(picked, home=home)
+                    loaded = _load_agy_pool(home)
+                    if loaded:
+                        mod, cfg_path, _, p_path = loaded
+                        mod.drop_account(email, cfg_path=cfg_path, p_path=p_path)
+                    print(_t(f"✓ 已移除 {email}", f"✓ Removed {email}", home=home))
+            except AgySwapError as exc:
+                print(f"✗ {exc}", file=sys.stderr)
+            continue
+
+        if choice == "gcloud":
+            accounts = [a for a in load_gacct_registry(home, sync_back=False) if a.get("gcloud")]
+            g_opts = [(str(i), f"{a['id']:<10} {a['email']}") for i, a in enumerate(accounts, start=1)]
             picked = select_from_menu(
-                _t("选择要切换的目标账号:", "Select target account to activate:", home=home),
-                acct_opts,
+                _t("选择 GCloud 默认账号:", "Select default GCloud account:", home=home),
+                [*g_opts, ("b", _t("返回", "Back", home=home))],
                 home=home,
             )
-            if not picked or picked == "b" or not picked.isdigit() or not (1 <= int(picked) <= len(accounts)):
-                continue
-            target_acct = accounts[int(picked) - 1]
-            has_agy = bool(target_acct.get("agy"))
-            has_gcloud = bool(target_acct.get("gcloud"))
-            svc_target = "all"
-            if has_agy and has_gcloud:
-                s_choice = select_from_menu(
-                    _t(
-                        f"选择要为 {target_acct['id']} ({target_acct['email']}) 切换的服务范围:",
-                        f"Select services to switch for {target_acct['id']} ({target_acct['email']}):",
-                        home=home,
-                    ),
-                    [
-                        ("1", _t("全部切换 (AGY + GCloud)", "Switch all (AGY + GCloud)", home=home)),
-                        ("2", _t("仅切换 Antigravity CLI (AGY)", "Antigravity CLI only (AGY)", home=home)),
-                        ("3", _t("仅切换 Google Cloud (GCloud)", "Google Cloud only (GCloud)", home=home)),
-                        ("b", _t("返回", "Back", home=home)),
-                    ],
-                    home=home,
-                )
-                if not s_choice or s_choice == "b":
-                    continue
-                svc_target = {"1": "all", "2": "agy", "3": "gcloud"}.get(s_choice, "all")
-            elif has_agy:
-                svc_target = "agy"
-            elif has_gcloud:
-                svc_target = "gcloud"
-            try:
-                use_unified_account(target_acct["id"], svc_target, home=home)
-            except AgySwapError as exc:
-                print(f"✗ {exc}", file=sys.stderr)
+            if picked in dict(g_opts):
+                try:
+                    use_unified_account(accounts[int(picked) - 1]["id"], "gcloud", home=home)
+                except AgySwapError as exc:
+                    print(f"✗ {exc}", file=sys.stderr)
             continue
 
-        if choice == "3":
+        if choice == "u":
             print(
                 _t(
                     "\n⏳ 正在并发查询所有账号的 Colab CU 余额与 Antigravity 模型额度...",
@@ -2327,7 +2639,7 @@ def interactive_menu(home: Path | None = None) -> int:
                 return 0
             continue
 
-        if choice == "4":
+        if choice == "colab":
             accounts = [a for a in load_gacct_registry(home, sync_back=False) if a.get("colab")]
             if not accounts:
                 print(_t("尚未配置任何绑定了 Colab 的账号。", "No accounts wired with Colab yet.", home=home))
@@ -2370,7 +2682,7 @@ def interactive_menu(home: Path | None = None) -> int:
                     return 0
             continue
 
-        if choice == "5":
+        if choice == "n":
             accounts = load_gacct_registry(home, sync_back=True)
             l_opts = [(str(i), f"{a['id']:<10} {a['email']}") for i, a in enumerate(accounts, start=1)]
             l_opts.extend([
@@ -2386,7 +2698,9 @@ def interactive_menu(home: Path | None = None) -> int:
             if not l_pick or l_pick == "b":
                 continue
             if l_pick == "d":
-                main_agyswap(["add", "--discover"])
+                if main_agyswap(["add", "--discover"]) == 0:
+                    for meta in load_sequence(home)["accounts"].values():
+                        _join_agy_pool(meta["email"], meta.get("alias") or "", home=home)
                 continue
             if l_pick == "n":
                 try:
@@ -2428,7 +2742,7 @@ def interactive_menu(home: Path | None = None) -> int:
                 login_service(target_id, svc_map[svc_pick], home=home)
             continue
 
-        if choice == "6":
+        if choice == "trainpool":
             sync_trainpool(home=home)
             continue
 
@@ -2640,6 +2954,8 @@ def main_agyswap(argv: list[str] | None = None) -> int:
                 )
             return 0
 
+        if cmd == "best":
+            return switch_best(as_json=args.json)
         if cmd in ("switch", "sw", "next"):
             res = switch_to(args.target if cmd != "next" else None)
         else:
@@ -2681,12 +2997,6 @@ def main_gswap(argv: list[str]) -> int:
     if first in ("-h", "--help", "help"):
         print(get_help_text())
         return 0
-    if first == "lang":
-        return handle_lang_command(argv[1] if len(argv) > 1 else None)
-    if first in ("menu", "-i", "--interactive"):
-        return interactive_menu()
-    if first == "list":
-        return print_gacct_list()
     if first in ("status", "-s", "--status"):
         with_q = "-q" in argv[1:] or "--quota" in argv[1:]
         as_json = "--json" in argv[1:]
@@ -2696,21 +3006,29 @@ def main_gswap(argv: list[str]) -> int:
         as_json = "--json" in argv[1:]
         rest = [x for x in argv[1:] if x != "--json"]
         return print_unified_status(include_quota=True, target=rest[0] if rest else None, as_json=as_json)
+    if first == "auto":
+        try:
+            return auto_switch(as_json="--json" in argv[1:], dry_run="--dry-run" in argv[1:])
+        except AgySwapError as exc:
+            print(f"✗ {exc}", file=sys.stderr)
+            return 1
+    if first == "best":
+        try:
+            return switch_best(as_json="--json" in argv[1:])
+        except AgySwapError as exc:
+            print(f"✗ {exc}", file=sys.stderr)
+            return 1
     if first == "sync-trainpool":
         return sync_trainpool()
     if first == "login" and len(argv) == 3 and not argv[1].startswith("-"):
         return login_service(argv[1], argv[2])
-    if first in ("use", "switch", "sw", "next"):
+    if first == "use" and len(argv) >= 2:
         try:
-            if first == "next" or len(argv) < 2:
-                return use_unified_account(None, "agy")
             svc = argv[2] if len(argv) > 2 else "all"
             return use_unified_account(argv[1], svc)
         except AgySwapError as exc:
             print(f"✗ {exc}", file=sys.stderr)
             return 1
-    if first in ("add", "remove", "rm", "delete"):
-        return main_agyswap(argv)
 
     # Account-scoped dispatch: `gswap <id> colab|usage|drive|gcloud|agy ...`
     accounts = load_gacct_registry(sync_back=True)
@@ -2718,8 +3036,8 @@ def main_gswap(argv: list[str]) -> int:
     if acct is None:
         sys.exit(
             _t(
-                f"gswap: 未知账号 '{first}' (请查看: gswap list)",
-                f"gswap: unknown account '{first}' (see: gswap list)",
+                f"gswap: 未知账号 '{first}' (请查看: gswap status)",
+                f"gswap: unknown account '{first}' (see: gswap status)",
             )
         )
 
@@ -2743,7 +3061,16 @@ def main_gswap(argv: list[str]) -> int:
         rc = use_unified_account(acct["id"], "agy")
         if rc == 0 and rest:
             agy_bin = shutil.which("agy") or str(Path.home() / ".local" / "bin" / "agy")
-            _exec_service([agy_bin, *rest])
+            loaded = _load_agy_pool()
+            if loaded:
+                mod, cfg_path, st_path, p_path = loaded
+                cmd, pool_env, _ = mod.build_exec_invocation(
+                    agy_bin, rest, cfg_path=cfg_path, st_path=st_path, p_path=p_path,
+                    account_name=acct["email"],
+                )
+                _exec_service(cmd, env=pool_env)
+            else:
+                _exec_service([agy_bin, *rest])
         return rc
     else:
         sys.exit(

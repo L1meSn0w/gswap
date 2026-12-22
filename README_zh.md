@@ -8,7 +8,7 @@ Google 多账号交互式切换器、隔离执行器与实时额度/算力看板
 - **Google Colab (`colab-cli`)** — 多账号独立 ADC 凭据与会话状态隔离、实时查询 Compute Units (CU) 算力余额 / 消耗速率 / 活跃 GPU 会话，以及多账号训练池注册表导出。
 - **Google Drive (`rclone`)** — 多账号远端自动映射，支持 `:path` 简写自动展开为对应账号的 `<remote>:path`。
 - **Google Cloud SDK (`gcloud`)** — 多账号命名配置隔离、默认 Project 自动注入，以及全局默认 `active_config` 一键切换。
-- **中英双语界面 (`zh` / `en`)** — 原生支持简体中文与英文（支持根据系统环境变量自动识别、在交互菜单内按 `[l]` 一键切换并持久化，或通过 `gswap lang zh|en` 切换）。
+- **中英双语界面 (`zh` / `en`)** — 原生支持简体中文与英文（支持根据系统环境变量自动识别、也可在菜单「更多功能」里切换）。
 
 零第三方 Python 依赖（仅使用 Python 3.10+ 标准库）。
 
@@ -38,69 +38,49 @@ uv tool install git+https://github.com/L1meSn0w/gswap.git
 
 ### 1. 交互式菜单（直接输入 `gswap`）
 
-在终端直接输入 `gswap` 即可进入交互式菜单，支持 **`↑` / `↓` 方向键（或 `j` / `k`）+ 回车** 选择，也支持直接按 **`1`–`6` / `l` / `q`** 快捷键：
+在终端直接输入 `gswap`，日常功能都在菜单里。用 **`↑` / `↓`（或 `j` / `k`）+ 回车** 选择，也可直接按快捷键：
 
 ```text
 ╭──────────────────────────────────────────────────────────────────────────╮
 │  gswap — Google 多账号管理中心 (AGY · Colab · Drive · GCloud)            │
 ╰──────────────────────────────────────────────────────────────────────────╯
-  [1] default    primary@example.com        (colab drive gcloud) [train-pool] [GCP激活]
-      drive=gd-main: · gcloud=main-cfg(my-gcp-project-01)
-* [2] second     alice@example.com          (agy colab drive gcloud) [train-pool] [AGY激活]
-      agy=slot#1 · drive=gd-second: · gcloud=second(-)
-  [3] bob        bob@example.com            (agy)
-      agy=slot#2
 
-请选择操作: (↑/↓ 选择, Enter 确认, 或直接按快捷键, q 退出)
- ❯ [1] ⚡ 快速轮换下一个 AGY 账号 (alice@example.com → bob@example.com)
-   [2] 🔀 指定切换账号 (AGY / GCloud 全局默认账号)
-   [3] 📊 查看实时额度与算力看板 (AGY 5h/周限 + Colab CU)
-   [4] 🚀 Colab 算力与 GPU 会话查询 (usage / sessions)
-   [5] 🔑 账号登录 / 绑定新服务 (agy · colab · drive · gcloud)
-   [6] 🔄 同步 Colab 训练池配置 (sync-trainpool)
-   [l] 🌐 语言 / Language: 简体中文 (切换为 English)
-   [q] 退出 (Quit)
+请选择: (↑/↓ 选择, Enter 确认, 或直接按快捷键, q 退出)
+ ❯ [a] 🤖 切到推荐账号（按额度）
+   [1] 🔀 切到 alice@example.com  ← 当前
+   [2] 🔀 切到 bob@example.com
+   [u] 📊 查看额度
+   [n] ➕ 添加 / 登录账号
+   [m] ⚙️  更多功能
+   [q] 退出
 ```
+
+**更多功能**里有：切换 GCloud 默认账号、Colab 算力与 GPU 会话、移除 AGY 账号、导出训练池配置、切换界面语言。
+
+推荐账号由 `quota_recommend.py` 计算：先用 24 小时内就要重置的额度，再用剩余 ≥30% 的账号，最后一段按距重置的时间均匀使用。
 
 ---
 
-### 2. 命令行直达用法
-
-所有菜单功能也可直接通过命令行参数调用：
+### 2. 供脚本调用的命令
 
 ```bash
-# 查看所有 Google 账号与已绑定服务状态（秒出，不发起网络请求）
-gswap status
-gswap list
+gswap status [acct] [--json]              # 账号与已绑定服务，不查额度
+gswap quota [acct] [--json]               # 附带实时 Colab CU 与 AGY 5h/周限额度
+gswap best [--json]                       # 切到推荐的 AGY 账号
+gswap auto [--dry-run] [--json]           # 同上，但有后台 agy 任务时跳过（适合定时器）
+gswap use <acct> [all|agy|gcloud]         # 切换默认账号
 
-# 并发查询所有（或指定）账号的 Colab CU 算力余额 + Antigravity 5h/周限模型额度
-gswap -q
-gswap quota second
-
-# 快速轮换到下一个 Antigravity CLI 账号
-gswap next
-
-# 切换指定账号为全局默认账号（同时切换 AGY 与 gcloud，也可指定单一服务）
-gswap use second
-gswap use second agy
-gswap use default gcloud
-
-# 以指定账号身份运行各类工具（支持账号 ID、序号 1/2/3、邮箱前缀）
+# 以指定账号运行服务（账号 ID、序号或邮箱前缀）
 gswap second colab sessions
 gswap 1 usage
 gswap default drive lsd :
 gswap default gcloud compute instances list
-gswap second agy
 
-# 为指定账号交互式授权绑定新服务
-gswap login <acct_id> agy|colab|drive|gcloud
-gswap add --discover
-
-# 查看或切换界面语言（zh / en）
-gswap lang zh
-gswap lang en
-gswap -q --lang en
+gswap login <acct> agy|colab|drive|gcloud # 授权绑定服务
+gswap sync-trainpool                      # 导出 Colab 训练池注册表
 ```
+
+**从 0.3 升级：** `next`、`sw`、`switch`、`menu`、`list`、`add`、`remove`、`lang` 已删除，请改用菜单；临时指定语言用 `--lang zh|en`。
 
 ---
 
