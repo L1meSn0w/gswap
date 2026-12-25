@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import datetime as dt
 import json
 import os
@@ -1287,50 +1288,62 @@ def format_reset_local(iso_str: str, home: Path | None = None) -> str:
         return iso_str
 
 
+def _fetch_slot_quota(
+    num: int | str, email: str, home: Path | None = None
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    doc = load_slot_token(num, email, home=home)
+    refreshed, quota = fetch_quota_summary(doc, home=home)
+    return doc, refreshed, quota
+
+
+def _apply_slot_quota(
+    target: dict[str, Any],
+    quota_key: str,
+    err_key: str,
+    future: Any,
+    num: int | str,
+    email: str,
+    is_active: bool,
+    home: Path | None = None,
+) -> None:
+    try:
+        doc, refreshed, quota = future.result()
+    except Exception as exc:
+        target[err_key] = str(exc)
+        return
+    if refreshed.get("token") != doc.get("token") or refreshed.get("expiry") != doc.get("expiry"):
+        save_slot_token(num, email, refreshed, home=home)
+        if is_active:
+            sync_live_stores(refreshed, home=home)
+    target[quota_key] = quota
+    target["gemini_headroom"] = gemini_headroom(quota)
+
+
 def collect_status(include_quota: bool = True, home: Path | None = None) -> dict[str, Any]:
     seq = load_sequence(home)
     save_current_live_to_slot(seq, home=home)
     active_str = detect_active_slot(seq, home=home)
     accounts = seq.get("accounts") or {}
     order = [int(x) for x in (seq.get("sequence") or []) if str(x) in accounts]
+
     rows: list[dict[str, Any]] = []
-
-    def fetch(num: int, email: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-        doc = load_slot_token(num, email, home=home)
-        refreshed, quota = fetch_quota_summary(doc, home=home)
-        return doc, refreshed, quota
-
-    futures: dict[int, Any] = {}
-    pool = ThreadPoolExecutor(max_workers=4) if include_quota and order else None
-    for num in order:
-        if pool:   # 各槽位并发查（每个槽位一次隔离 agy /quota，约数秒）
-            futures[num] = pool.submit(fetch, num, accounts[str(num)]["email"])
-    for num in order:
-        num_str = str(num)
-        meta = accounts[num_str]
-        email = meta["email"]
-        is_active = num_str == active_str
-        row: dict[str, Any] = {
-            "slot": num,
-            "email": email,
-            "alias": meta.get("alias") or email.split("@")[0],
-            "active": is_active,
-            "added": meta.get("added"),
-        }
-        if num in futures:
-            try:
-                doc, refreshed, quota = futures[num].result()
-                if refreshed.get("token") != doc.get("token") or refreshed.get("expiry") != doc.get("expiry"):
-                    save_slot_token(num, email, refreshed, home=home)
-                    if is_active:
-                        sync_live_stores(refreshed, home=home)
-                row["quota"] = quota
-                row["gemini_headroom"] = gemini_headroom(quota)
-            except Exception as exc:
-                row["quota_error"] = str(exc)
-        rows.append(row)
-    if pool:
-        pool.shutdown(wait=True)
+    with ThreadPoolExecutor(max_workers=4) if (include_quota and order) else nullcontext() as pool:
+        # 各槽位并发查（每个槽位一次隔离 agy /quota，约数秒）
+        futures = {num: pool.submit(_fetch_slot_quota, num, accounts[str(num)]["email"], home) for num in order} if pool else {}
+        for num in order:
+            meta = accounts[str(num)]
+            email = meta["email"]
+            is_active = str(num) == active_str
+            row: dict[str, Any] = {
+                "slot": num,
+                "email": email,
+                "alias": meta.get("alias") or email.split("@")[0],
+                "active": is_active,
+                "added": meta.get("added"),
+            }
+            if num in futures:
+                _apply_slot_quota(row, "quota", "quota_error", futures[num], num, email, is_active, home=home)
+            rows.append(row)
 
     best = best_slot(rows) if include_quota else None
     return {
@@ -1366,41 +1379,6 @@ def _print_agy_quota_groups(groups: list[dict[str, Any]], home: Path | None = No
         print(f"      - {g['name']:<22}: {s5:<18} | {sw}")
     if gemini_error:
         print(f"      - {'Gemini Models':<22}: {gemini_error}")
-
-
-def print_status_table(status_data: dict[str, Any], include_quota: bool = True, home: Path | None = None) -> None:
-    rows = status_data.get("accounts") or []
-    if not rows:
-        print(
-            _t(
-                "尚未配置任何 Antigravity 账号。请在 gswap 菜单「添加 / 登录账号」添加。",
-                "No Antigravity accounts configured. Add one in the gswap menu: Add / login account.",
-                home=home,
-            )
-        )
-        return
-
-    active_tag = _t(" [当前激活]", " [ACTIVE]", home=home)
-    best_tag = _t(" [推荐：按两段式最该先用，可 `gswap best`]", " [RECOMMENDED by two-phase rule, `gswap best`]", home=home)
-    recommended = status_data.get("recommended_slot")
-    for row in rows:
-        mark = "*" if row["active"] else " "
-        state_lbl = (active_tag if row["active"] else "") + (best_tag if recommended == row["slot"] and not row["active"] else "")
-        quota = row.get("quota") or {}
-        tier_lbl = f" · {quota['tier']}" if quota.get("tier") else ""
-        print(f"{mark} [{row['slot']}] {row['email']} ({row['alias']}){tier_lbl}{state_lbl}")
-        if not include_quota:
-            continue
-        if row.get("quota_error"):
-            print(
-                _t(
-                    f"      额度查询异常: {row['quota_error']}",
-                    f"      Quota query error: {row['quota_error']}",
-                    home=home,
-                )
-            )
-            continue
-        _print_agy_quota_groups(quota.get("groups") or [], home=home, gemini_error=quota.get("gemini_error"))
 
 
 def remove_slot(target: str, home: Path | None = None) -> dict[str, Any]:
@@ -1880,6 +1858,109 @@ def sync_trainpool(home: Path | None = None) -> int:
     return 0
 
 
+def _collect_unified_rows(
+    selected: list[tuple[int, dict[str, Any]]],
+    include_quota: bool,
+    active_slot: str | None,
+    active_gcloud: str | None,
+    home: Path | None = None,
+) -> tuple[list[tuple[dict[str, Any], dict[str, Any]]], dict[str, Any] | None]:
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    with ThreadPoolExecutor(max_workers=6) if (include_quota and selected) else nullcontext() as pool:
+        colab_futs = {idx: pool.submit(fetch_colab_usage_summary, a, home) for idx, a in selected if pool and a.get("colab")}
+        agy_futs = {
+            idx: pool.submit(_fetch_slot_quota, a["agy"]["slot"], a.get("email") or "", home)
+            for idx, a in selected
+            if pool and (a.get("agy") or {}).get("slot") is not None
+        }
+        for idx, a in selected:
+            email = a.get("email") or ""
+            agy_slot = (a.get("agy") or {}).get("slot")
+            is_agy_active = agy_slot is not None and str(agy_slot) == str(active_slot)
+            gblock = a.get("gcloud") or {}
+            row_info: dict[str, Any] = {
+                "index": idx,
+                "id": a.get("id") or f"acct-{idx}",
+                "email": email,
+                "services": [s for s in ("agy", "colab", "drive", "gcloud") if a.get(s)],
+                "active_agy": is_agy_active,
+                "active_gcloud": bool(active_gcloud and gblock.get("configuration") == active_gcloud),
+                "train_pool": bool((a.get("colab") or {}).get("train_pool")),
+            }
+            if idx in colab_futs:
+                row_info["colab_usage"] = colab_futs[idx].result()
+            if idx in agy_futs and agy_slot is not None:
+                _apply_slot_quota(row_info, "agy_quota", "agy_quota_error", agy_futs[idx], agy_slot, email, is_agy_active, home=home)
+            pairs.append((a, row_info))
+
+    agy_rows = [
+        dict(row, slot=row["index"], active=row["active_agy"], quota=row.get("agy_quota"))
+        for _, row in pairs
+        if row.get("agy_quota")
+    ]
+    return pairs, (best_slot(agy_rows) if include_quota else None)
+
+
+def _print_unified_row(a: dict[str, Any], row_info: dict[str, Any], include_quota: bool, home: Path | None = None) -> None:
+    is_agy_active = row_info["active_agy"]
+    is_gcloud_active = row_info["active_gcloud"]
+    mark = "*" if (is_agy_active or is_gcloud_active) else " "
+    svc_str = " ".join(row_info["services"]) or "-"
+    badges: list[str] = []
+    if row_info["train_pool"]:
+        badges.append("[train-pool]")
+    if is_agy_active:
+        badges.append(_t("[AGY激活]", "[AGY Active]", home=home))
+    if is_gcloud_active:
+        badges.append(_t("[GCP激活]", "[GCP Active]", home=home))
+    badge_str = (" " + " ".join(badges)) if badges else ""
+    print(f"{mark} [{row_info['index']}] {row_info['id']:<10} {row_info['email']:<26} ({svc_str}){badge_str}")
+
+    meta_parts: list[str] = []
+    agy_slot = (a.get("agy") or {}).get("slot")
+    if agy_slot is not None:
+        tier_lbl = (row_info.get("agy_quota") or {}).get("tier") or ""
+        meta_parts.append(f"agy=slot#{agy_slot}" + (f"({tier_lbl})" if tier_lbl else ""))
+    if a.get("drive"):
+        meta_parts.append(f"drive={a['drive'].get('remote')}:")
+    if a.get("gcloud"):
+        gblock = a.get("gcloud") or {}
+        meta_parts.append(f"gcloud={gblock.get('configuration') or '-'}({gblock.get('project') or '-'})")
+    if meta_parts:
+        print(f"      {' · '.join(meta_parts)}")
+
+    if not include_quota:
+        return
+    cu = row_info.get("colab_usage")
+    if isinstance(cu, dict):
+        if cu.get("error"):
+            print(_t(f"      - [Colab] 异常: {cu['error']}", f"      - [Colab] Error: {cu['error']}", home=home))
+        elif cu.get("balance_cu") is not None:
+            print(
+                _t(
+                    f"      - {'Colab Compute Units':<22}: 余额 {cu['balance_cu']:7.2f} CU   | "
+                    f"速率 {cu['rate']} · 活跃会话 {cu['active_assignments']}",
+                    f"      - {'Colab Compute Units':<22}: Balance {cu['balance_cu']:7.2f} CU | "
+                    f"Rate {cu['rate']} · Active sessions {cu['active_assignments']}",
+                    home=home,
+                )
+            )
+    if row_info.get("agy_quota_error"):
+        print(
+            _t(
+                f"      - [AGY] 额度查询异常: {row_info['agy_quota_error']}",
+                f"      - [AGY] Quota query error: {row_info['agy_quota_error']}",
+                home=home,
+            )
+        )
+    elif row_info.get("agy_quota"):
+        _print_agy_quota_groups(
+            row_info["agy_quota"].get("groups") or [],
+            home=home,
+            gemini_error=row_info["agy_quota"].get("gemini_error"),
+        )
+
+
 def print_unified_status(
     include_quota: bool = False,
     target: str | None = None,
@@ -1888,11 +1969,16 @@ def print_unified_status(
 ) -> int:
     accounts = load_gacct_registry(home, sync_back=False)
     if not accounts:
-        data = collect_status(include_quota=include_quota, home=home)
         if as_json:
-            print(json.dumps(data, ensure_ascii=False, indent=2))
+            print(json.dumps({"active_slot": None, "recommended_slot": None, "accounts": []}, ensure_ascii=False, indent=2))
         else:
-            print_status_table(data, include_quota=include_quota, home=home)
+            print(
+                _t(
+                    "尚未配置任何 Antigravity 账号。请在 gswap 菜单「添加 / 登录账号」添加。",
+                    "No Antigravity accounts configured. Add one in the gswap menu: Add / login account.",
+                    home=home,
+                )
+            )
         return 0
 
     seq = load_sequence(home)
@@ -1900,154 +1986,38 @@ def print_unified_status(
     active_slot = detect_active_slot(seq, home=home)
     active_gcloud = detect_active_gcloud_config(accounts, home=home)
 
-    filtered = accounts
+    selected = list(enumerate(accounts, start=1))
     if target:
         chosen = resolve_gacct_account(accounts, target)
         if not chosen:
             print(
-                _t(
-                    f"✗ 未找到匹配的 Google 账号: {target}",
-                    f"✗ No matching Google account found: {target}",
-                    home=home,
-                ),
+                _t(f"✗ 未找到匹配的 Google 账号: {target}", f"✗ No matching Google account found: {target}", home=home),
                 file=sys.stderr,
             )
             return 1
-        filtered = [chosen]
+        selected = [(idx, a) for idx, a in selected if a is chosen]
 
-    colab_futures: dict[int, Any] = {}
-    agy_futures: dict[int, Any] = {}
-    pool: ThreadPoolExecutor | None = None
-    if include_quota:
-        pool = ThreadPoolExecutor(max_workers=6)
-        for idx, a in enumerate(accounts, start=1):
-            if a not in filtered:
-                continue
-            if a.get("colab"):
-                colab_futures[idx] = pool.submit(fetch_colab_usage_summary, a, home)
-            agy_slot = (a.get("agy") or {}).get("slot")
-            if agy_slot is not None:
-                email = a.get("email") or ""
-
-                def _fetch_agy(slot_num: Any = agy_slot, acct_email: str = email) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-                    d = load_slot_token(slot_num, acct_email, home=home)
-                    ref, q = fetch_quota_summary(d, home=home)
-                    return d, ref, q
-
-                agy_futures[idx] = pool.submit(_fetch_agy)
-
-    out_rows: list[dict[str, Any]] = []
-    for idx, a in enumerate(accounts, start=1):
-        if a not in filtered:
-            continue
-        aid = a.get("id") or f"acct-{idx}"
-        email = a.get("email") or ""
-        agy_meta = a.get("agy") or {}
-        agy_slot = agy_meta.get("slot")
-        is_agy_active = agy_slot is not None and str(agy_slot) == str(active_slot)
-        gblock = a.get("gcloud") or {}
-        is_gcloud_active = bool(active_gcloud and gblock.get("configuration") == active_gcloud)
-        wired = [s for s in ("agy", "colab", "drive", "gcloud") if a.get(s)]
-
-        row_info: dict[str, Any] = {
-            "index": idx,
-            "id": aid,
-            "email": email,
-            "services": wired,
-            "active_agy": is_agy_active,
-            "active_gcloud": is_gcloud_active,
-            "train_pool": bool((a.get("colab") or {}).get("train_pool")),
-        }
-
-        if include_quota:
-            if idx in colab_futures:
-                row_info["colab_usage"] = colab_futures[idx].result()
-            if idx in agy_futures and agy_slot is not None:
-                try:
-                    doc, refreshed, qsummary = agy_futures[idx].result()
-                    if refreshed.get("token") != doc.get("token") or refreshed.get("expiry") != doc.get("expiry"):
-                        save_slot_token(agy_slot, email, refreshed, home=home)
-                        if is_agy_active:
-                            sync_live_stores(refreshed, home=home)
-                    row_info["agy_quota"] = qsummary
-                    row_info["gemini_headroom"] = gemini_headroom(qsummary)
-                except Exception as exc:
-                    row_info["agy_quota_error"] = str(exc)
-
-        out_rows.append(row_info)
-
-        if as_json:
-            continue
-
-        mark = "*" if (is_agy_active or is_gcloud_active) else " "
-        svc_str = " ".join(wired) or "-"
-        badges: list[str] = []
-        if row_info["train_pool"]:
-            badges.append("[train-pool]")
-        if is_agy_active:
-            badges.append(_t("[AGY激活]", "[AGY Active]", home=home))
-        if is_gcloud_active:
-            badges.append(_t("[GCP激活]", "[GCP Active]", home=home))
-        badge_str = (" " + " ".join(badges)) if badges else ""
-        print(f"{mark} [{idx}] {aid:<10} {email:<26} ({svc_str}){badge_str}")
-
-        meta_parts: list[str] = []
-        if agy_slot is not None:
-            tier_lbl = (row_info.get("agy_quota") or {}).get("tier") or ""
-            meta_parts.append(f"agy=slot#{agy_slot}" + (f"({tier_lbl})" if tier_lbl else ""))
-        if a.get("drive"):
-            meta_parts.append(f"drive={a['drive'].get('remote')}:")
-        if a.get("gcloud"):
-            gcfg = gblock.get("configuration") or "-"
-            gproj = gblock.get("project") or "-"
-            meta_parts.append(f"gcloud={gcfg}({gproj})")
-        if meta_parts:
-            print(f"      {' · '.join(meta_parts)}")
-
-        if include_quota:
-            cu = row_info.get("colab_usage")
-            if isinstance(cu, dict):
-                if cu.get("error"):
-                    print(
-                        _t(
-                            f"      - [Colab] 异常: {cu['error']}",
-                            f"      - [Colab] Error: {cu['error']}",
-                            home=home,
-                        )
-                    )
-                elif cu.get("balance_cu") is not None:
-                    print(
-                        _t(
-                            f"      - {'Colab Compute Units':<22}: 余额 {cu['balance_cu']:7.2f} CU   | "
-                            f"速率 {cu['rate']} · 活跃会话 {cu['active_assignments']}",
-                            f"      - {'Colab Compute Units':<22}: Balance {cu['balance_cu']:7.2f} CU | "
-                            f"Rate {cu['rate']} · Active sessions {cu['active_assignments']}",
-                            home=home,
-                        )
-                    )
-            if row_info.get("agy_quota_error"):
-                print(
-                    _t(
-                        f"      - [AGY] 额度查询异常: {row_info['agy_quota_error']}",
-                        f"      - [AGY] Quota query error: {row_info['agy_quota_error']}",
-                        home=home,
-                    )
-                )
-            elif row_info.get("agy_quota"):
-                _print_agy_quota_groups(row_info["agy_quota"].get("groups") or [], home=home,
-                                        gemini_error=row_info["agy_quota"].get("gemini_error"))
-
-    agy_rows = [dict(r, slot=r["index"], active=r["active_agy"], quota=r.get("agy_quota"))
-                for r in out_rows if r.get("agy_quota")]
-    best = best_slot(agy_rows) if include_quota else None
+    pairs, best = _collect_unified_rows(selected, include_quota, active_slot, active_gcloud, home=home)
     if as_json:
-        print(json.dumps({"accounts": out_rows, "recommended_agy_email": best["email"] if best else None},
-                         ensure_ascii=False, indent=2))
-    elif best and not best["active"]:
-        print(_t(
-            f"→ 推荐 AGY 账号：{best['email']}（{score_reason(best, home)}）；在 gswap 菜单选「切到推荐账号」切换",
-            f"→ Recommended AGY account: {best['email']} ({score_reason(best, home)}); pick it in the gswap menu to switch",
-            home=home))
+        print(
+            json.dumps(
+                {"accounts": [row for _, row in pairs], "recommended_agy_email": best["email"] if best else None},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    for acct, row_info in pairs:
+        _print_unified_row(acct, row_info, include_quota, home=home)
+    if best and not best["active"]:
+        print(
+            _t(
+                f"→ 推荐 AGY 账号：{best['email']}（{score_reason(best, home)}）；在 gswap 菜单选「切到推荐账号」切换",
+                f"→ Recommended AGY account: {best['email']} ({score_reason(best, home)}); pick it in the gswap menu to switch",
+                home=home,
+            )
+        )
     return 0
 
 
