@@ -369,17 +369,8 @@ def discover_oauth_client(home: Path | None = None) -> tuple[str, str]:
         except OSError:
             continue
         idx = blob.find(id_bytes)
-        if idx != -1:
-            window = blob[max(0, idx - 4096) : min(len(blob), idx + 4096)]
-            m = secret_pat.search(window)
-            if m:
-                secret = m.group(0).decode("ascii")
-                try:
-                    atomic_write_json(cache_file, {"client_id": DEFAULT_CLIENT_ID, "client_secret": secret})
-                except OSError:
-                    pass
-                return DEFAULT_CLIENT_ID, secret
-        m = secret_pat.search(blob)
+        m = secret_pat.search(blob[max(0, idx - 4096) : idx + 4096]) if idx != -1 else None
+        m = m or secret_pat.search(blob)
         if m:
             secret = m.group(0).decode("ascii")
             try:
@@ -414,24 +405,14 @@ def parse_token_blob(raw: str | bytes | dict[str, Any]) -> dict[str, Any]:
         except Exception as exc:
             raise AgySwapError(_t(f"无效的 JSON Token: {exc}", f"Invalid JSON token: {exc}")) from exc
 
-    if isinstance(doc.get("token"), dict):
-        inner = doc["token"]
-        email = doc.get("id_token_email") or doc.get("email") or inner.get("email")
-        doc = {
-            "token": inner.get("access_token") or inner.get("token") or "",
-            "refresh_token": inner.get("refresh_token") or "",
-            "token_uri": inner.get("token_uri") or TOKEN_URI,
-            "client_id": inner.get("client_id") or DEFAULT_CLIENT_ID,
-            "client_secret": inner.get("client_secret") or "",
-            "scopes": inner.get("scopes") or DEFAULT_SCOPES,
-            "expiry": inner.get("expiry") or "",
-            "auth_method": doc.get("auth_method") or "consumer",
-        }
-        if email:
-            doc["email"] = email
-
-    access_token = doc.get("token") or doc.get("access_token") or ""
-    refresh_token = doc.get("refresh_token") or ""
+    nested = isinstance(doc.get("token"), dict)
+    src = doc["token"] if nested else doc
+    access_token = (
+        (src.get("access_token") or src.get("token") or "")
+        if nested
+        else (src.get("token") or src.get("access_token") or "")
+    )
+    refresh_token = src.get("refresh_token") or ""
     if not refresh_token and not access_token:
         raise AgySwapError(
             _t(
@@ -443,14 +424,14 @@ def parse_token_blob(raw: str | bytes | dict[str, Any]) -> dict[str, Any]:
     normalized: dict[str, Any] = {
         "token": access_token,
         "refresh_token": refresh_token,
-        "token_uri": doc.get("token_uri") or TOKEN_URI,
-        "client_id": doc.get("client_id") or DEFAULT_CLIENT_ID,
-        "client_secret": doc.get("client_secret") or "",
-        "scopes": doc.get("scopes") or list(DEFAULT_SCOPES),
-        "expiry": doc.get("expiry") or "1970-01-01T00:00:00Z",
+        "token_uri": src.get("token_uri") or TOKEN_URI,
+        "client_id": src.get("client_id") or DEFAULT_CLIENT_ID,
+        "client_secret": src.get("client_secret") or "",
+        "scopes": src.get("scopes") or list(DEFAULT_SCOPES),
+        "expiry": src.get("expiry") or "1970-01-01T00:00:00Z",
         "auth_method": doc.get("auth_method") or "consumer",
     }
-    email_val = doc.get("id_token_email") or doc.get("email")
+    email_val = doc.get("id_token_email") or doc.get("email") or src.get("email")
     if email_val:
         normalized["email"] = str(email_val).strip().lower()
     return normalized
@@ -1066,6 +1047,23 @@ def _clear_agy_pool_pin(home: Path | None = None) -> bool:
         return False
 
 
+def _find_live_slot(
+    seq: dict[str, Any], live: dict[str, Any], home: Path | None = None, *, match_access: bool = False
+) -> tuple[str, str] | None:
+    """Return (slot_str, email) for the managed slot matching `live`, or None."""
+    for num_str, meta in (seq.get("accounts") or {}).items():
+        email = meta.get("email") or ""
+        try:
+            slot_doc = load_slot_token(num_str, email, home=home)
+        except AgySwapError:
+            continue
+        if live.get("refresh_token") and live.get("refresh_token") == slot_doc.get("refresh_token"):
+            return str(num_str), email
+        if match_access and live.get("token") and live.get("token") == slot_doc.get("token"):
+            return str(num_str), email
+    return None
+
+
 def detect_active_slot(seq: dict[str, Any], home: Path | None = None) -> str | None:
     """Match active AGY slot: prefer agy-pool interactive state when direct pool is enabled, else live CLI token."""
     accounts = seq.get("accounts") or {}
@@ -1080,18 +1078,9 @@ def detect_active_slot(seq: dict[str, Any], home: Path | None = None) -> str | N
         active = seq.get("activeAccountNumber")
         return str(active) if active is not None and str(active) in accounts else None
 
-    for num_str, meta in accounts.items():
-        email = meta.get("email") or ""
-        try:
-            slot_doc = load_slot_token(num_str, email, home=home)
-        except AgySwapError:
-            continue
-        if live.get("refresh_token") and live.get("refresh_token") == slot_doc.get("refresh_token"):
-            return str(num_str)
-        if live.get("token") and live.get("token") == slot_doc.get("token"):
-            return str(num_str)
-    # A live token file exists on disk but does not match any managed slot
-    return None
+    matched = _find_live_slot(seq, live, home=home, match_access=True)
+    # A live token file exists on disk but does not match any managed slot -> None
+    return matched[0] if matched else None
 
 
 def save_current_live_to_slot(seq: dict[str, Any], home: Path | None = None) -> str | None:
@@ -1099,17 +1088,12 @@ def save_current_live_to_slot(seq: dict[str, Any], home: Path | None = None) -> 
     live = read_live_cli_token(home)
     if not live:
         return None
-    accounts = seq.get("accounts") or {}
-    for num_str, meta in accounts.items():
-        email = meta.get("email") or ""
-        try:
-            slot_doc = load_slot_token(num_str, email, home=home)
-        except AgySwapError:
-            continue
-        if live.get("refresh_token") and live.get("refresh_token") == slot_doc.get("refresh_token"):
-            save_slot_token(num_str, email, live, home=home)
-            return str(num_str)
-    return None
+    matched = _find_live_slot(seq, live, home=home)
+    if not matched:
+        return None
+    num_str, email = matched
+    save_slot_token(num_str, email, live, home=home)
+    return num_str
 
 
 def upsert_account(
@@ -1557,14 +1541,18 @@ def _exec_service(cmd: list[str], env: dict[str, str] | None = None) -> None:
     os.execvpe(cmd[0], cmd, {**os.environ, **(env or {})})
 
 
-def run_colab_service(acct: dict[str, Any], args: list[str], home: Path | None = None) -> None:
+def _colab_cmd(c_cfg: dict[str, Any], args: list[str], home: Path | None = None) -> tuple[list[str], dict[str, str]]:
     settings = load_gacct_settings(home)
+    sessions_path = Path(_p(c_cfg["sessions"]))
+    sessions_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [_p(settings["colab_bin"]), "--auth", "adc", "--config", str(sessions_path), *args]
+    return cmd, {"GOOGLE_APPLICATION_CREDENTIALS": _p(c_cfg["adc"])}
+
+
+def run_colab_service(acct: dict[str, Any], args: list[str], home: Path | None = None) -> None:
     c = _need_service(acct, "colab", home=home)
-    Path(_p(c["sessions"])).parent.mkdir(parents=True, exist_ok=True)
-    _exec_service(
-        [_p(settings["colab_bin"]), "--auth", "adc", "--config", _p(c["sessions"]), *args],
-        {"GOOGLE_APPLICATION_CREDENTIALS": _p(c["adc"])},
-    )
+    cmd, env = _colab_cmd(c, args, home=home)
+    _exec_service(cmd, env)
 
 
 def run_drive_service(acct: dict[str, Any], args: list[str], home: Path | None = None) -> None:
@@ -1588,16 +1576,14 @@ def fetch_colab_usage_summary(acct: dict[str, Any], home: Path | None = None, ti
     c = acct.get("colab")
     if not isinstance(c, dict) or not c.get("adc") or not c.get("sessions"):
         return None
-    settings = load_gacct_settings(home)
     adc_path = Path(_p(c["adc"]))
-    sessions_path = Path(_p(c["sessions"]))
     if not adc_path.is_file():
         return {"error": f"missing ADC ({adc_path})"}
-    sessions_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd, extra_env = _colab_cmd(c, ["usage"], home=home)
     try:
         proc = subprocess.run(
-            [_p(settings["colab_bin"]), "--auth", "adc", "--config", str(sessions_path), "usage"],
-            env={**os.environ, "GOOGLE_APPLICATION_CREDENTIALS": str(adc_path)},
+            cmd,
+            env={**os.environ, **extra_env},
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -1652,7 +1638,7 @@ def switch_gcloud_default(acct: dict[str, Any]) -> bool:
 
 def _authorize_colab_adc_inline(
     aid: str,
-     adc_path: Path,
+    adc_path: Path,
     python_bin: str,
     expected_email: str | None = None,
 ) -> None:
@@ -1693,11 +1679,112 @@ def _authorize_colab_adc_inline(
     subprocess.run([python_bin, "-c", code, str(adc_path), expected_email or ""], check=True)
 
 
+def _login_colab(acct: dict[str, Any], settings: dict[str, str]) -> None:
+    cid = acct["id"]
+    adc_rel = f"{settings['colab_secrets_dir']}/colab-adc-{cid}.json"
+    _authorize_colab_adc_inline(cid, Path(_p(adc_rel)), _p(settings["python_bin"]), expected_email=acct.get("email"))
+    acct["colab"] = {
+        "adc": adc_rel,
+        "sessions": f"{settings['colab_sessions_dir']}/{cid}/sessions.json",
+        "max_per_gpu": 3,
+        "train_pool": False,
+    }
+
+
+def _login_gcloud(acct: dict[str, Any], settings: dict[str, str]) -> None:
+    cid = acct["id"]
+    gcloud_dir = settings["gcloud_dir"]
+    gcloud_bin = _p(settings["gcloud_bin"])
+    env = {**os.environ, "CLOUDSDK_CONFIG": _p(gcloud_dir)}
+    subprocess.run([gcloud_bin, "config", "configurations", "create", cid, "--no-activate"], env=env, check=False)
+    subprocess.run(
+        [gcloud_bin, f"--configuration={cid}", "auth", "login", "--no-launch-browser", acct["email"]],
+        env=env,
+        check=True,
+    )
+    acct["gcloud"] = {"config_dir": gcloud_dir, "configuration": cid, "project": None}
+
+
+def _login_drive(acct: dict[str, Any], settings: dict[str, str], home: Path | None = None) -> None:
+    cid = acct["id"]
+    existing = acct.get("drive") or {}
+    remote = existing.get("remote", f"gd-{cid}")
+    config = existing.get("rclone_config", settings["rclone_conf"])
+    base = [_p(settings["rclone_bin"]), "--config", _p(config)]
+    remotes = subprocess.run(base + ["listremotes"], check=True, text=True, stdout=subprocess.PIPE).stdout.splitlines()
+    if remote + ":" not in remotes:
+        subprocess.run(
+            base + ["config", "create", remote, "drive", "scope=drive", "config_is_local=false", "--no-output"],
+            check=True,
+        )
+    print(
+        _t(f"gswap: 请在浏览器中授权 {acct['email']}", f"gswap: authorize {acct['email']} in the browser", home=home),
+        flush=True,
+    )
+    subprocess.run(base + ["config", "reconnect", remote + ":"], check=True)
+    subprocess.run(base + ["lsf", remote + ":", "--max-depth", "1"], check=True, stdout=subprocess.DEVNULL)
+    acct["drive"] = {"rclone_config": config, "remote": remote}
+
+
+def _login_agy(acct: dict[str, Any], home: Path | None = None) -> int:
+    cid = acct["id"]
+    seq = load_sequence(home)
+    save_current_live_to_slot(seq, home=home)
+    prev_doc = read_live_cli_token(home)
+    for p in (cli_token_path(home), standalone_token_path(home)):
+        if p.exists():
+            try:
+                os.chmod(p, 0o600)
+            except OSError:
+                pass
+
+    def _fail(msg: str, rc: int = 1) -> int:
+        if prev_doc:
+            sync_live_stores(prev_doc, home=home)
+        print(msg, file=sys.stderr)
+        return rc
+
+    subprocess.run(["agy", "logout"], check=False)
+    rc = subprocess.run(["agy", "login"]).returncode
+    if rc != 0:
+        return _fail(
+            _t(f"✗ `agy login` 退出码非零: {rc}", f"✗ `agy login` exited with non-zero status: {rc}", home=home),
+            rc,
+        )
+    live_doc = read_live_cli_token(home) or read_keyring_token()
+    if not live_doc:
+        return _fail(
+            _t("✗ 登录后未检测到新的 Antigravity 凭据", "✗ No new Antigravity credentials detected after login", home=home)
+        )
+    logged_email = resolve_token_and_email(live_doc, home=home)[1].strip().lower()
+    expected_email = str(acct.get("email") or "").strip().lower()
+    if expected_email and logged_email != expected_email:
+        return _fail(
+            _t(
+                f"✗ 登录邮箱 ({logged_email}) 与目标账号 '{cid}' ({expected_email}) 不一致，已回滚。",
+                f"✗ Logged-in email ({logged_email}) does not match target '{cid}' ({expected_email}); rolled back.",
+                home=home,
+            )
+        )
+    num, email, _ = upsert_account(live_doc, alias=cid, make_active=True, home=home)
+    _join_agy_pool(email, cid, home=home, reseed=True)
+    sync_live_stores(load_slot_token(num, email, home=home), home=home)
+    load_gacct_registry(home, sync_back=True)
+    print(
+        _t(
+            f"✓ 已为 {cid} ({acct['email']}) 绑定 agy (槽位 #{num})",
+            f"✓ agy wired for {cid} ({acct['email']}) (slot #{num})",
+            home=home,
+        )
+    )
+    return 0
+
+
 def login_service(aid: str, svc: str, home: Path | None = None) -> int:
     settings = load_gacct_settings(home)
     accounts = load_gacct_registry(home)
-    a = resolve_gacct_account(accounts, aid)
-    if a is None:
+    acct = resolve_gacct_account(accounts, aid)
+    if acct is None:
         sys.exit(
             _t(
                 f"gswap: 请先在 {gacct_registry_path(home)} 中添加账号 '{aid}' (id/email)",
@@ -1706,114 +1793,14 @@ def login_service(aid: str, svc: str, home: Path | None = None) -> int:
             )
         )
 
-    canonical_id = a["id"]
+    if svc == "agy":
+        return _login_agy(acct, home=home)
     if svc == "colab":
-        adc_rel = f"{settings['colab_secrets_dir']}/colab-adc-{canonical_id}.json"
-        _authorize_colab_adc_inline(
-            canonical_id,
-            Path(_p(adc_rel)),
-            _p(settings["python_bin"]),
-            expected_email=a.get("email"),
-        )
-        a["colab"] = {
-            "adc": adc_rel,
-            "sessions": f"{settings['colab_sessions_dir']}/{canonical_id}/sessions.json",
-            "max_per_gpu": 3,
-            "train_pool": False,
-        }
+        _login_colab(acct, settings)
     elif svc == "gcloud":
-        gcloud_dir = settings["gcloud_dir"]
-        gcloud_bin = _p(settings["gcloud_bin"])
-        env = {**os.environ, "CLOUDSDK_CONFIG": _p(gcloud_dir)}
-        subprocess.run(
-            [gcloud_bin, "config", "configurations", "create", canonical_id, "--no-activate"],
-            env=env,
-            check=False,
-        )
-        subprocess.run(
-            [gcloud_bin, f"--configuration={canonical_id}", "auth", "login", "--no-launch-browser", a["email"]],
-            env=env,
-            check=True,
-        )
-        a["gcloud"] = {"config_dir": gcloud_dir, "configuration": canonical_id, "project": None}
+        _login_gcloud(acct, settings)
     elif svc == "drive":
-        existing = a.get("drive") or {}
-        remote = existing.get("remote", f"gd-{canonical_id}")
-        config = existing.get("rclone_config", settings["rclone_conf"])
-        base = [_p(settings["rclone_bin"]), "--config", _p(config)]
-        remotes = subprocess.run(base + ["listremotes"], check=True, text=True, stdout=subprocess.PIPE).stdout.splitlines()
-        if remote + ":" not in remotes:
-            subprocess.run(
-                base + ["config", "create", remote, "drive", "scope=drive", "config_is_local=false", "--no-output"],
-                check=True,
-            )
-        print(
-            _t(
-                f"gswap: 请在浏览器中授权 {a['email']}",
-                f"gswap: authorize {a['email']} in the browser",
-                home=home,
-            ),
-            flush=True,
-        )
-        subprocess.run(base + ["config", "reconnect", remote + ":"], check=True)
-        subprocess.run(base + ["lsf", remote + ":", "--max-depth", "1"], check=True, stdout=subprocess.DEVNULL)
-        a["drive"] = {"rclone_config": config, "remote": remote}
-    elif svc == "agy":
-        seq = load_sequence(home)
-        save_current_live_to_slot(seq, home=home)
-        prev_doc = read_live_cli_token(home)
-        for p in (cli_token_path(home), standalone_token_path(home)):
-            if p.exists():
-                try:
-                    os.chmod(p, 0o600)
-                except OSError:
-                    pass
-        subprocess.run(["agy", "logout"], check=False)
-        rc = subprocess.run(["agy", "login"]).returncode
-        if rc != 0:
-            if prev_doc:
-                sync_live_stores(prev_doc, home=home)
-            print(
-                _t(f"✗ `agy login` 退出码非零: {rc}", f"✗ `agy login` exited with non-zero status: {rc}", home=home),
-                file=sys.stderr,
-            )
-            return rc
-        live_doc = read_live_cli_token(home) or read_keyring_token()
-        if not live_doc:
-            if prev_doc:
-                sync_live_stores(prev_doc, home=home)
-            print(
-                _t("✗ 登录后未检测到新的 Antigravity 凭据", "✗ No new Antigravity credentials detected after login", home=home),
-                file=sys.stderr,
-            )
-            return 1
-        logged_email = resolve_token_and_email(live_doc, home=home)[1].strip().lower()
-        expected_email = str(a.get("email") or "").strip().lower()
-        if expected_email and logged_email != expected_email:
-            if prev_doc:
-                sync_live_stores(prev_doc, home=home)
-            print(
-                _t(
-                    f"✗ 登录邮箱 ({logged_email}) 与目标账号 '{canonical_id}' ({expected_email}) 不一致，已回滚。",
-                    f"✗ Logged-in email ({logged_email}) does not match target '{canonical_id}' ({expected_email}); rolled back.",
-                    home=home,
-                ),
-                file=sys.stderr,
-            )
-            return 1
-        num, email, _ = upsert_account(live_doc, alias=canonical_id, make_active=True, home=home)
-        _join_agy_pool(email, canonical_id, home=home, reseed=True)
-        doc = load_slot_token(num, email, home=home)
-        sync_live_stores(doc, home=home)
-        load_gacct_registry(home, sync_back=True)
-        print(
-            _t(
-                f"✓ 已为 {canonical_id} ({a['email']}) 绑定 agy (槽位 #{num})",
-                f"✓ agy wired for {canonical_id} ({a['email']}) (slot #{num})",
-                home=home,
-            )
-        )
-        return 0
+        _login_drive(acct, settings, home=home)
     else:
         sys.exit(
             _t(
@@ -1826,8 +1813,8 @@ def login_service(aid: str, svc: str, home: Path | None = None) -> int:
     save_gacct_registry(accounts, home=home)
     print(
         _t(
-            f"✓ 已为 {canonical_id} ({a['email']}) 绑定 {svc}",
-            f"✓ {svc} wired for {canonical_id} ({a['email']})",
+            f"✓ 已为 {acct['id']} ({acct['email']}) 绑定 {svc}",
+            f"✓ {svc} wired for {acct['id']} ({acct['email']})",
             home=home,
         )
     )
@@ -2044,40 +2031,50 @@ def auto_switch(home: Path | None = None, as_json: bool = False, dry_run: bool =
     log = swap_dir(home) / "auto.jsonl"
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     busy = busy_agy_tasks(home)
+    rows = collect_status(include_quota=True, home=home).get("accounts") or []
+    active = next((r for r in rows if r.get("active")), None)
+    best = best_slot(rows)
     forced = False
+    week = None
     if busy:
         # Under constant background load the active account could drain completely, so below the threshold
         # switch anyway: running agy processes keep their in-memory token.
-        data = collect_status(include_quota=True, home=home)
-        rows = data.get("accounts") or []
-        active = next((r for r in rows if r.get("active")), None)
         week = (_gemini_windows((active or {}).get("quota")).get("weekly") or {}).get("remaining_percent")
-        best = best_slot(rows) if isinstance(week, (int, float)) and week < BUSY_FORCE_BELOW_PCT else None
-        forced = bool(best and not best.get("active") and (best.get("score") or {}).get("stage") != "blocked")
-        if not forced:
-            rec = {"at": stamp, "action": "skip_busy", "busy": busy[:5], "active_week": week}
-    if not busy or forced:
-        if not busy:
-            data = collect_status(include_quota=True, home=home)
-        rows = data.get("accounts") or []
-        best = best_slot(rows)
-        active = next((r for r in rows if r.get("active")), None)
-        if not best:
-            rec = {"at": stamp, "action": "no_quota"}
-        elif best.get("active"):
-            rec = {"at": stamp, "action": "keep", "email": best["email"], "reason": score_reason(best, home)}
-        elif dry_run:
-            rec = {"at": stamp, "action": "would_switch", "from": (active or {}).get("email"),
-                   "to": best["email"], "reason": score_reason(best, home)}
-        else:
-            _, had_pin = _agy_pool_active_email(home=home)
-            res = switch_to(str(best["slot"]), home=home)
-            if not had_pin:
-                _clear_agy_pool_pin(home=home)
-            rec = {"at": stamp, "action": "switched", "from": (active or {}).get("email"),
-                   "to": res["email"], "reason": score_reason(best, home)}
-            if forced:
-                rec["forced_busy"] = busy[:5]
+        forced = (
+            isinstance(week, (int, float))
+            and week < BUSY_FORCE_BELOW_PCT
+            and bool(best and not best.get("active") and (best.get("score") or {}).get("stage") != "blocked")
+        )
+
+    if busy and not forced:
+        rec: dict[str, Any] = {"at": stamp, "action": "skip_busy", "busy": busy[:5], "active_week": week}
+    elif not best:
+        rec = {"at": stamp, "action": "no_quota"}
+    elif best.get("active"):
+        rec = {"at": stamp, "action": "keep", "email": best["email"], "reason": score_reason(best, home)}
+    elif dry_run:
+        rec = {
+            "at": stamp,
+            "action": "would_switch",
+            "from": (active or {}).get("email"),
+            "to": best["email"],
+            "reason": score_reason(best, home),
+        }
+    else:
+        _, had_pin = _agy_pool_active_email(home=home)
+        res = switch_to(str(best["slot"]), home=home)
+        if not had_pin:
+            _clear_agy_pool_pin(home=home)
+        rec = {
+            "at": stamp,
+            "action": "switched",
+            "from": (active or {}).get("email"),
+            "to": res["email"],
+            "reason": score_reason(best, home),
+        }
+        if forced:
+            rec["forced_busy"] = busy[:5]
+
     if not dry_run:
         log.parent.mkdir(parents=True, exist_ok=True)
         with log.open("a", encoding="utf-8") as fh:
@@ -2145,6 +2142,21 @@ def resume_auto(home: Path | None = None) -> int:
     return 0
 
 
+def _switch_agy_and_print(target: str | None, home: Path | None = None) -> int:
+    res = switch_to(target, home=home)
+    if res.get("refresh_warning"):
+        print(f"! {res['refresh_warning']}", file=sys.stderr)
+    pin_note = _pin_note(bool(res.get("agy_pool_pinned")), home)
+    print(
+        _t(
+            f"✓ 已切换 Antigravity CLI 账号 → [{res['slot']}] {res['email']} ({res['alias']}){pin_note}",
+            f"✓ Switched Antigravity CLI account → [{res['slot']}] {res['email']} ({res['alias']}){pin_note}",
+            home=home,
+        )
+    )
+    return 0
+
+
 def use_unified_account(target: str | None = None, service: str = "all", home: Path | None = None) -> int:
     """Switch active default account across agy and/or gcloud."""
     if service not in ("all", "agy", "gcloud"):
@@ -2164,18 +2176,7 @@ def use_unified_account(target: str | None = None, service: str = "all", home: P
                     home=home,
                 )
             )
-        res = switch_to(None, home=home)
-        if res.get("refresh_warning"):
-            print(f"! {res['refresh_warning']}", file=sys.stderr)
-        pin_note = _pin_note(bool(res.get("agy_pool_pinned")), home)
-        print(
-            _t(
-                f"✓ 已切换 Antigravity CLI 账号 → [{res['slot']}] {res['email']} ({res['alias']}){pin_note}",
-                f"✓ Switched Antigravity CLI account → [{res['slot']}] {res['email']} ({res['alias']}){pin_note}",
-                home=home,
-            )
-        )
-        return 0
+        return _switch_agy_and_print(None, home=home)
 
     accounts = load_gacct_registry(home, sync_back=True)
     acct = resolve_gacct_account(accounts, target) if accounts else None
@@ -2188,18 +2189,7 @@ def use_unified_account(target: str | None = None, service: str = "all", home: P
                     home=home,
                 )
             )
-        res = switch_to(target, home=home)
-        if res.get("refresh_warning"):
-            print(f"! {res['refresh_warning']}", file=sys.stderr)
-        pin_note = _pin_note(bool(res.get("agy_pool_pinned")), home)
-        print(
-            _t(
-                f"✓ 已切换 Antigravity CLI 账号 → [{res['slot']}] {res['email']} ({res['alias']}){pin_note}",
-                f"✓ Switched Antigravity CLI account → [{res['slot']}] {res['email']} ({res['alias']}){pin_note}",
-                home=home,
-            )
-        )
-        return 0
+        return _switch_agy_and_print(target, home=home)
 
     aid = acct.get("id") or acct["email"]
     email = acct["email"]
@@ -2633,15 +2623,9 @@ def interactive_menu(home: Path | None = None) -> int:
             if not act_pick or act_pick == "b" or act_pick not in ("1", "2"):
                 continue
             subcmd = "usage" if act_pick == "1" else "sessions"
-            settings = load_gacct_settings(home)
-            c_cfg = c_acct["colab"]
-            Path(_p(c_cfg["sessions"])).parent.mkdir(parents=True, exist_ok=True)
+            cmd, extra_env = _colab_cmd(c_acct["colab"], [subcmd], home=home)
             print()
-            subprocess.run(
-                [_p(settings["colab_bin"]), "--auth", "adc", "--config", _p(c_cfg["sessions"]), subcmd],
-                env={**os.environ, "GOOGLE_APPLICATION_CREDENTIALS": _p(c_cfg["adc"])},
-                check=False,
-            )
+            subprocess.run(cmd, env={**os.environ, **extra_env}, check=False)
             if os.environ.get("GSWAP_SIMPLE_MENU") != "1":
                 try:
                     input(_t("\n按回车键返回菜单...", "\nPress Enter to return to menu...", home=home))
