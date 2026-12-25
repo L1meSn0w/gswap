@@ -2398,11 +2398,17 @@ def select_from_menu(
         home=home,
     )
     print(f"\n\x1b[1m{title}\x1b[0m \x1b[2m{hint}\x1b[0m")
-    for i, (key, label) in enumerate(options):
-        if i == idx:
-            print(f" \x1b[1;36m❯ [{key}] {label}\x1b[0m")
-        else:
-            print(f"   [{key}] {label}")
+
+    def _render_options(redraw: bool = False) -> None:
+        if redraw:
+            sys.stdout.write(f"\x1b[{len(options)}A\r")
+        for i, (okey, label) in enumerate(options):
+            prefix = "\x1b[2K" if redraw else ""
+            line = f" \x1b[1;36m❯ [{okey}] {label}\x1b[0m\n" if i == idx else f"   [{okey}] {label}\n"
+            sys.stdout.write(prefix + line)
+        sys.stdout.flush()
+
+    _render_options(redraw=False)
 
     while True:
         k = _read_raw_key()
@@ -2424,38 +2430,181 @@ def select_from_menu(
             idx = key_map[k.lower()]
             has_prefix_collision = sum(1 for ok in key_map if ok.startswith(k.lower())) > 1
             if not has_prefix_collision:
-                # Redraw highlight on chosen row before returning
-                sys.stdout.write(f"\x1b[{len(options)}A\r")
-                for i, (okey, label) in enumerate(options):
-                    sys.stdout.write("\x1b[2K")
-                    if i == idx:
-                        sys.stdout.write(f" \x1b[1;36m❯ [{okey}] {label}\x1b[0m\n")
-                    else:
-                        sys.stdout.write(f"   [{okey}] {label}\n")
-                sys.stdout.flush()
+                _render_options(redraw=True)
                 return options[idx][0]
         else:
             continue
 
-        sys.stdout.write(f"\x1b[{len(options)}A\r")
-        for i, (okey, label) in enumerate(options):
-            sys.stdout.write("\x1b[2K")
-            if i == idx:
-                sys.stdout.write(f" \x1b[1;36m❯ [{okey}] {label}\x1b[0m\n")
-            else:
-                sys.stdout.write(f"   [{okey}] {label}\n")
-        sys.stdout.flush()
+        _render_options(redraw=True)
+
+
+def _pause_menu(home: Path | None = None) -> bool:
+    """Wait for Enter before returning to menu unless simple-menu mode is active. Returns False to quit."""
+    if os.environ.get("GSWAP_SIMPLE_MENU") == "1":
+        return True
+    try:
+        input(_t("\n按回车键返回菜单...", "\nPress Enter to return to menu...", home=home))
+        return True
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+
+def _menu_more(pooled: bool, home: Path | None = None) -> str | None:
+    pin_option = [("1", _t("📌 长期固定一个 AGY 账号（不自动恢复）", "📌 Pin an AGY account with no expiry", home=home))]
+    more = select_from_menu(
+        _t("更多功能:", "More:", home=home),
+        [
+            *(pin_option if pooled else []),
+            ("2", _t("☁️  切换 GCloud 默认账号", "☁️  Switch default GCloud account", home=home)),
+            ("3", _t("🚀 Colab 算力与 GPU 会话", "🚀 Colab compute & GPU sessions", home=home)),
+            ("4", _t("🗑  移除 AGY 账号", "🗑  Remove an AGY account", home=home)),
+            ("5", _t("🔄 同步 Colab 训练池配置", "🔄 Sync Colab train-pool registry", home=home)),
+            ("l", _t("🌐 切换为 English", "🌐 切换为简体中文", home=home)),
+            ("b", _t("返回", "Back", home=home)),
+        ],
+        home=home,
+    )
+    return {"1": "pin", "2": "gcloud", "3": "colab", "4": "remove", "5": "trainpool", "l": "l"}.get(more or "")
+
+
+def _menu_pin_or_remove(choice: str, slots: list[tuple[str, str]], home: Path | None = None) -> None:
+    title = (
+        _t("选择要长期固定的账号:", "Select account to pin:", home=home)
+        if choice == "pin"
+        else _t("选择要移除的账号:", "Select account to remove:", home=home)
+    )
+    picked = select_from_menu(title, [*slots, ("b", _t("返回", "Back", home=home))], home=home)
+    email = dict(slots).get(picked or "")
+    if not email or not picked:
+        return
+    if choice == "pin":
+        switch_to(email, home=home)
+        if _sync_agy_pool_pin(email, home=home, ttl_hours=0):
+            print(_t(f"✓ 已长期固定 {email}，选「自动选号」才会恢复", f"✓ Pinned {email} until you pick Auto", home=home))
+        else:
+            print(_t(f"✓ 已切换到 {email}", f"✓ Switched to {email}", home=home))
+        return
+    sure = select_from_menu(
+        _t(
+            f"移除 {email}：删除 gswap 保存的登录凭据并退出自动选号，旧会话保留。确定吗？",
+            f"Remove {email}: deletes the gswap credentials and leaves auto-select; old sessions stay. Continue?",
+            home=home,
+        ),
+        [("b", _t("返回", "Back", home=home)), ("y", _t("确定移除", "Remove", home=home))],
+        home=home,
+    )
+    if sure == "y":
+        remove_slot(picked, home=home)
+        loaded = _load_agy_pool(home)
+        if loaded:
+            mod, cfg_path, _, p_path = loaded
+            mod.drop_account(email, cfg_path=cfg_path, p_path=p_path)
+        print(_t(f"✓ 已移除 {email}", f"✓ Removed {email}", home=home))
+
+
+def _menu_switch_gcloud(home: Path | None = None) -> None:
+    accounts = [a for a in load_gacct_registry(home, sync_back=False) if a.get("gcloud")]
+    g_opts = [(str(i), f"{a['id']:<10} {a['email']}") for i, a in enumerate(accounts, start=1)]
+    picked = select_from_menu(
+        _t("选择 GCloud 默认账号:", "Select default GCloud account:", home=home),
+        [*g_opts, ("b", _t("返回", "Back", home=home))],
+        home=home,
+    )
+    if picked in dict(g_opts):
+        use_unified_account(accounts[int(picked) - 1]["id"], "gcloud", home=home)
+
+
+def _menu_colab(home: Path | None = None) -> bool:
+    accounts = [a for a in load_gacct_registry(home, sync_back=False) if a.get("colab")]
+    if not accounts:
+        print(_t("尚未配置任何绑定了 Colab 的账号。", "No accounts wired with Colab yet.", home=home))
+        return True
+    c_opts = [(str(i), f"{a['id']:<10} {a['email']}") for i, a in enumerate(accounts, start=1)]
+    c_opts.append(("b", _t("返回上一级", "Back", home=home)))
+    c_pick = select_from_menu(_t("选择要查看的 Colab 账号:", "Select Colab account:", home=home), c_opts, home=home)
+    if not c_pick or not c_pick.isdigit() or not (1 <= int(c_pick) <= len(accounts)):
+        return True
+    c_acct = accounts[int(c_pick) - 1]
+    act_pick = select_from_menu(
+        _t(f"选择 Colab 操作 ({c_acct['id']}):", f"Select Colab action ({c_acct['id']}):", home=home),
+        [
+            ("1", _t("查看算力余额与消耗速率 (colab usage)", "Show CU balance & burn rate (colab usage)", home=home)),
+            ("2", _t("查看活跃 GPU 会话列表 (colab sessions)", "List active GPU sessions (colab sessions)", home=home)),
+            ("b", _t("返回", "Back", home=home)),
+        ],
+        home=home,
+    )
+    if act_pick not in ("1", "2"):
+        return True
+    cmd, extra_env = _colab_cmd(c_acct["colab"], ["usage" if act_pick == "1" else "sessions"], home=home)
+    print()
+    subprocess.run(cmd, env={**os.environ, **extra_env}, check=False)
+    return _pause_menu(home)
+
+
+def _menu_add_or_login(home: Path | None = None) -> None:
+    accounts = load_gacct_registry(home, sync_back=True)
+    l_opts = [(str(i), f"{a['id']:<10} {a['email']}") for i, a in enumerate(accounts, start=1)]
+    l_opts.extend([
+        ("n", _t("➕ 新增 Google 账号到注册表", "➕ Add new Google account to registry", home=home)),
+        ("d", _t("🔍 自动扫描导入本机已登录 AGY 凭据 (--discover)", "🔍 Auto-discover local AGY credentials (--discover)", home=home)),
+        ("b", _t("返回上一级", "Back", home=home)),
+    ])
+    l_pick = select_from_menu(_t("选择要绑定服务的账号:", "Select account to wire service:", home=home), l_opts, home=home)
+    if not l_pick or l_pick == "b":
+        return
+    if l_pick == "d":
+        discover_local_agy_accounts(home=home)
+        for meta in load_sequence(home)["accounts"].values():
+            _join_agy_pool(meta["email"], meta.get("alias") or "", home=home)
+        return
+    if l_pick == "n":
+        try:
+            new_id = input(
+                _t("请输入新账号简称 ID (如 third / work): ", "Enter new account short ID (e.g. third / work): ", home=home)
+            ).strip()
+            new_email = input(
+                _t("请输入新账号 Google 邮箱: ", "Enter new account Google email: ", home=home)
+            ).strip()
+        except (EOFError, KeyboardInterrupt):
+            return
+        if not new_id or not new_email:
+            return
+        accounts.append({"id": new_id, "email": new_email, "note": ""})
+        save_gacct_registry(accounts, home=home)
+        target_id = new_id
+    elif l_pick.isdigit() and 1 <= int(l_pick) <= len(accounts):
+        target_id = accounts[int(l_pick) - 1]["id"]
+    else:
+        return
+
+    svc_pick = select_from_menu(
+        _t(f"选择要为 '{target_id}' 授权的服务:", f"Select service to authorize for '{target_id}':", home=home),
+        [
+            ("1", "Antigravity CLI (agy)"),
+            ("2", "Google Colab (colab)"),
+            ("3", "Google Drive (drive / rclone)"),
+            ("4", "Google Cloud (gcloud)"),
+            ("b", _t("返回", "Back", home=home)),
+        ],
+        home=home,
+    )
+    svc_map = {"1": "agy", "2": "colab", "3": "drive", "4": "gcloud"}
+    if svc_pick in svc_map:
+        login_service(target_id, svc_map[svc_pick], home=home)
 
 
 def interactive_menu(home: Path | None = None) -> int:
     """Launch the ccswap-style interactive multi-account menu."""
     while True:
-        zh = get_lang(home) == "zh"
         print("\n╭──────────────────────────────────────────────────────────────────────────╮")
-        if zh:
-            print("│  gswap — Google 多账号管理中心 (AGY · Colab · Drive · GCloud)            │")
-        else:
-            print("│  gswap — Google Multi-Account Center (AGY · Colab · Drive · GCloud)      │")
+        print(
+            _t(
+                "│  gswap — Google 多账号管理中心 (AGY · Colab · Drive · GCloud)            │",
+                "│  gswap — Google Multi-Account Center (AGY · Colab · Drive · GCloud)      │",
+                home=home,
+            )
+        )
         print("╰──────────────────────────────────────────────────────────────────────────╯")
         seq = load_sequence(home)
         save_current_live_to_slot(seq, home=home)
@@ -2467,11 +2616,17 @@ def interactive_menu(home: Path | None = None) -> int:
         if pin:
             until = str(pin.get("expires_at") or "")[5:16].replace("T", " ")
             pin_lbl = _t(f"到 {until}", f"until {until}", home=home) if until else _t("长期", "no expiry", home=home)
-            auto_label = _t(f"🤖 恢复自动选号（现锁定 {pin.get('email')}，{pin_lbl}）",
-                            f"🤖 Back to auto (pinned to {pin.get('email')}, {pin_lbl})", home=home)
+            auto_label = _t(
+                f"🤖 恢复自动选号（现锁定 {pin.get('email')}，{pin_lbl}）",
+                f"🤖 Back to auto (pinned to {pin.get('email')}, {pin_lbl})",
+                home=home,
+            )
         else:
-            auto_label = (_t("🤖 自动选号", "🤖 Auto-select account", home=home) if pooled
-                          else _t("🤖 切到推荐账号（按额度）", "🤖 Switch to the recommended account (by quota)", home=home))
+            auto_label = (
+                _t("🤖 自动选号", "🤖 Auto-select account", home=home)
+                if pooled
+                else _t("🤖 切到推荐账号（按额度）", "🤖 Switch to the recommended account (by quota)", home=home)
+            )
         slots = [(str(n), str(seq_accounts[str(n)].get("email") or "")) for n in order]
         options = [("a", auto_label)]
         for num, email in slots:
@@ -2487,219 +2642,43 @@ def interactive_menu(home: Path | None = None) -> int:
         choice = select_from_menu(_t("请选择:", "Select:", home=home), options, home=home)
         if choice is None or choice == "q":
             return 0
-
         if choice == "m":
-            pin_option = [("1", _t("📌 长期固定一个 AGY 账号（不自动恢复）", "📌 Pin an AGY account with no expiry", home=home))]
-            more = select_from_menu(
-                _t("更多功能:", "More:", home=home),
-                [
-                    *(pin_option if pooled else []),
-                    ("2", _t("☁️  切换 GCloud 默认账号", "☁️  Switch default GCloud account", home=home)),
-                    ("3", _t("🚀 Colab 算力与 GPU 会话", "🚀 Colab compute & GPU sessions", home=home)),
-                    ("4", _t("🗑  移除 AGY 账号", "🗑  Remove an AGY account", home=home)),
-                    ("5", _t("🔄 同步 Colab 训练池配置", "🔄 Sync Colab train-pool registry", home=home)),
-                    ("l", _t("🌐 切换为 English", "🌐 切换为简体中文", home=home)),
-                    ("b", _t("返回", "Back", home=home)),
-                ],
-                home=home,
-            )
-            choice = {"1": "pin", "2": "gcloud", "3": "colab", "4": "remove", "5": "trainpool", "l": "l"}.get(more or "")
+            choice = _menu_more(pooled, home=home)
             if choice is None:
                 continue
 
-        if choice == "l":
-            new_lang = "en" if get_lang(home) == "zh" else "zh"
-            try:
-                save_lang_setting(new_lang, home=home)
-            except AgySwapError as exc:
-                print(f"✗ {exc}", file=sys.stderr)
-                continue
-            print(_t("✓ 界面语言已切换为简体中文", "✓ Display language switched to English", home=home))
-            continue
-
-        if choice == "a":
-            try:
+        try:
+            if choice == "l":
+                save_lang_setting("en" if get_lang(home) == "zh" else "zh", home=home)
+                print(_t("✓ 界面语言已切换为简体中文", "✓ Display language switched to English", home=home))
+            elif choice == "a":
                 resume_auto(home=home)
-            except AgySwapError as exc:
-                print(f"✗ {exc}", file=sys.stderr)
-            continue
-
-        if choice in dict(slots):
-            try:
+            elif choice in dict(slots):
                 use_unified_account(dict(slots)[choice], "agy", home=home)
-            except AgySwapError as exc:
-                print(f"✗ {exc}", file=sys.stderr)
-            continue
-
-        if choice in ("pin", "remove"):
-            title = (_t("选择要长期固定的账号:", "Select account to pin:", home=home) if choice == "pin"
-                     else _t("选择要移除的账号:", "Select account to remove:", home=home))
-            picked = select_from_menu(title, [*slots, ("b", _t("返回", "Back", home=home))], home=home)
-            email = dict(slots).get(picked or "")
-            if not email:
-                continue
-            try:
-                if choice == "pin":
-                    switch_to(email, home=home)
-                    if _sync_agy_pool_pin(email, home=home, ttl_hours=0):
-                        print(_t(f"✓ 已长期固定 {email}，选「自动选号」才会恢复",
-                                 f"✓ Pinned {email} until you pick Auto", home=home))
-                    else:
-                        print(_t(f"✓ 已切换到 {email}", f"✓ Switched to {email}", home=home))
-                    continue
-                sure = select_from_menu(
-                    _t(f"移除 {email}：删除 gswap 保存的登录凭据并退出自动选号，旧会话保留。确定吗？",
-                       f"Remove {email}: deletes the gswap credentials and leaves auto-select; old sessions stay. Continue?", home=home),
-                    [("b", _t("返回", "Back", home=home)), ("y", _t("确定移除", "Remove", home=home))],
-                    home=home,
+            elif choice in ("pin", "remove"):
+                _menu_pin_or_remove(choice, slots, home=home)
+            elif choice == "gcloud":
+                _menu_switch_gcloud(home=home)
+            elif choice == "u":
+                print(
+                    _t(
+                        "\n⏳ 正在并发查询所有账号的 Colab CU 余额与 Antigravity 模型额度...",
+                        "\n⏳ Querying Colab CU balances and Antigravity model quotas concurrently...",
+                        home=home,
+                    )
                 )
-                if sure == "y":
-                    remove_slot(picked, home=home)
-                    loaded = _load_agy_pool(home)
-                    if loaded:
-                        mod, cfg_path, _, p_path = loaded
-                        mod.drop_account(email, cfg_path=cfg_path, p_path=p_path)
-                    print(_t(f"✓ 已移除 {email}", f"✓ Removed {email}", home=home))
-            except AgySwapError as exc:
-                print(f"✗ {exc}", file=sys.stderr)
-            continue
-
-        if choice == "gcloud":
-            accounts = [a for a in load_gacct_registry(home, sync_back=False) if a.get("gcloud")]
-            g_opts = [(str(i), f"{a['id']:<10} {a['email']}") for i, a in enumerate(accounts, start=1)]
-            picked = select_from_menu(
-                _t("选择 GCloud 默认账号:", "Select default GCloud account:", home=home),
-                [*g_opts, ("b", _t("返回", "Back", home=home))],
-                home=home,
-            )
-            if picked in dict(g_opts):
-                try:
-                    use_unified_account(accounts[int(picked) - 1]["id"], "gcloud", home=home)
-                except AgySwapError as exc:
-                    print(f"✗ {exc}", file=sys.stderr)
-            continue
-
-        if choice == "u":
-            print(
-                _t(
-                    "\n⏳ 正在并发查询所有账号的 Colab CU 余额与 Antigravity 模型额度...",
-                    "\n⏳ Querying Colab CU balances and Antigravity model quotas concurrently...",
-                    home=home,
-                )
-            )
-            print_unified_status(include_quota=True, home=home)
-            if os.environ.get("GSWAP_SIMPLE_MENU") == "1":
-                continue
-            try:
-                input(_t("\n按回车键返回菜单...", "\nPress Enter to return to menu...", home=home))
-            except (EOFError, KeyboardInterrupt):
-                return 0
-            continue
-
-        if choice == "colab":
-            accounts = [a for a in load_gacct_registry(home, sync_back=False) if a.get("colab")]
-            if not accounts:
-                print(_t("尚未配置任何绑定了 Colab 的账号。", "No accounts wired with Colab yet.", home=home))
-                continue
-            c_opts = [(str(i), f"{a['id']:<10} {a['email']}") for i, a in enumerate(accounts, start=1)]
-            c_opts.append(("b", _t("返回上一级", "Back", home=home)))
-            c_pick = select_from_menu(
-                _t("选择要查看的 Colab 账号:", "Select Colab account:", home=home),
-                c_opts,
-                home=home,
-            )
-            if not c_pick or c_pick == "b" or not c_pick.isdigit() or not (1 <= int(c_pick) <= len(accounts)):
-                continue
-            c_acct = accounts[int(c_pick) - 1]
-            act_pick = select_from_menu(
-                _t(f"选择 Colab 操作 ({c_acct['id']}):", f"Select Colab action ({c_acct['id']}):", home=home),
-                [
-                    ("1", _t("查看算力余额与消耗速率 (colab usage)", "Show CU balance & burn rate (colab usage)", home=home)),
-                    ("2", _t("查看活跃 GPU 会话列表 (colab sessions)", "List active GPU sessions (colab sessions)", home=home)),
-                    ("b", _t("返回", "Back", home=home)),
-                ],
-                home=home,
-            )
-            if not act_pick or act_pick == "b" or act_pick not in ("1", "2"):
-                continue
-            subcmd = "usage" if act_pick == "1" else "sessions"
-            cmd, extra_env = _colab_cmd(c_acct["colab"], [subcmd], home=home)
-            print()
-            subprocess.run(cmd, env={**os.environ, **extra_env}, check=False)
-            if os.environ.get("GSWAP_SIMPLE_MENU") != "1":
-                try:
-                    input(_t("\n按回车键返回菜单...", "\nPress Enter to return to menu...", home=home))
-                except (EOFError, KeyboardInterrupt):
+                print_unified_status(include_quota=True, home=home)
+                if not _pause_menu(home):
                     return 0
-            continue
-
-        if choice == "n":
-            accounts = load_gacct_registry(home, sync_back=True)
-            l_opts = [(str(i), f"{a['id']:<10} {a['email']}") for i, a in enumerate(accounts, start=1)]
-            l_opts.extend([
-                ("n", _t("➕ 新增 Google 账号到注册表", "➕ Add new Google account to registry", home=home)),
-                ("d", _t("🔍 自动扫描导入本机已登录 AGY 凭据 (--discover)", "🔍 Auto-discover local AGY credentials (--discover)", home=home)),
-                ("b", _t("返回上一级", "Back", home=home)),
-            ])
-            l_pick = select_from_menu(
-                _t("选择要绑定服务的账号:", "Select account to wire service:", home=home),
-                l_opts,
-                home=home,
-            )
-            if not l_pick or l_pick == "b":
-                continue
-            if l_pick == "d":
-                try:
-                    discover_local_agy_accounts(home=home)
-                except AgySwapError as exc:
-                    print(f"✗ {exc}", file=sys.stderr)
-                else:
-                    for meta in load_sequence(home)["accounts"].values():
-                        _join_agy_pool(meta["email"], meta.get("alias") or "", home=home)
-                continue
-            if l_pick == "n":
-                try:
-                    new_id = input(
-                        _t("请输入新账号简称 ID (如 third / work): ", "Enter new account short ID (e.g. third / work): ", home=home)
-                    ).strip()
-                    new_email = input(
-                        _t("请输入新账号 Google 邮箱: ", "Enter new account Google email: ", home=home)
-                    ).strip()
-                except (EOFError, KeyboardInterrupt):
-                    continue
-                if not new_id or not new_email:
-                    continue
-                accounts.append({"id": new_id, "email": new_email, "note": ""})
-                save_gacct_registry(accounts, home=home)
-                target_id = new_id
-            elif l_pick.isdigit() and 1 <= int(l_pick) <= len(accounts):
-                target_id = accounts[int(l_pick) - 1]["id"]
-            else:
-                continue
-
-            svc_pick = select_from_menu(
-                _t(
-                    f"选择要为 '{target_id}' 授权的服务:",
-                    f"Select service to authorize for '{target_id}':",
-                    home=home,
-                ),
-                [
-                    ("1", "Antigravity CLI (agy)"),
-                    ("2", "Google Colab (colab)"),
-                    ("3", "Google Drive (drive / rclone)"),
-                    ("4", "Google Cloud (gcloud)"),
-                    ("b", _t("返回", "Back", home=home)),
-                ],
-                home=home,
-            )
-            svc_map = {"1": "agy", "2": "colab", "3": "drive", "4": "gcloud"}
-            if svc_pick in svc_map:
-                login_service(target_id, svc_map[svc_pick], home=home)
-            continue
-
-        if choice == "trainpool":
-            sync_trainpool(home=home)
-            continue
+            elif choice == "colab":
+                if not _menu_colab(home=home):
+                    return 0
+            elif choice == "n":
+                _menu_add_or_login(home=home)
+            elif choice == "trainpool":
+                sync_trainpool(home=home)
+        except AgySwapError as exc:
+            print(f"✗ {exc}", file=sys.stderr)
 
     return 0
 
