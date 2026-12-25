@@ -476,6 +476,230 @@ class GSwapTests(unittest.TestCase):
         with self.assertRaises(gswap.AgySwapError):
             gswap.use_unified_account(None, "gcloud", home=self.home)
 
+    def test_cli_subprocess_status_use_and_trainpool(self):
+        import subprocess
+
+        gswap_py = Path(gswap.__file__).resolve()
+        env = {**os.environ, "HOME": str(self.home)}
+        gcloud_dir = self.home / ".config" / "gcloud"
+        train_pool = self.home / ".config" / "train-pool" / "colab_accounts.json"
+        gswap.atomic_write_json(gswap.gacct_settings_path(self.home), {"train_pool_registry": str(train_pool)})
+        gswap.atomic_write_json(
+            gswap.gacct_registry_path(self.home),
+            [
+                {
+                    "id": "primary",
+                    "email": "alice@example.com",
+                    "colab": {
+                        "adc": str(self.home / "adc-a.json"),
+                        "sessions": str(self.home / "sess-a.json"),
+                        "max_per_gpu": 3,
+                        "train_pool": True,
+                    },
+                    "gcloud": {"config_dir": str(gcloud_dir), "configuration": "alice-cfg", "project": "p1"},
+                },
+                {
+                    "id": "second",
+                    "email": "bob@example.com",
+                    "gcloud": {"config_dir": str(gcloud_dir), "configuration": "bob-cfg", "project": None},
+                },
+            ],
+        )
+        gswap.upsert_account(self.sample_token("1//r1", "ya29.a1", "alice@example.com"), home=self.home, make_active=True)
+        gswap.upsert_account(self.sample_token("1//r2", "ya29.a2", "bob@example.com"), home=self.home, make_active=False)
+
+        def run(*args: str):
+            return subprocess.run(
+                [sys.executable, str(gswap_py), *args],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+
+        res_help = run("--help")
+        self.assertEqual(res_help.returncode, 0)
+        self.assertIn("gswap status|quota", res_help.stdout)
+
+        res_status = run("status", "--json")
+        self.assertEqual(res_status.returncode, 0)
+        payload = json.loads(res_status.stdout)
+        self.assertEqual([a["id"] for a in payload["accounts"]], ["primary", "second"])
+        self.assertTrue(payload["accounts"][0]["active_agy"])
+
+        res_use = run("use", "second", "all")
+        self.assertEqual(res_use.returncode, 0)
+        self.assertIn("agy(slot#2)", res_use.stdout)
+        self.assertIn("gcloud(bob-cfg)", res_use.stdout)
+        self.assertEqual((gcloud_dir / "active_config").read_text(encoding="utf-8").strip(), "bob-cfg")
+
+        res_short = run("primary")
+        self.assertEqual(res_short.returncode, 0)
+        self.assertIn("gcloud(alice-cfg)", res_short.stdout)
+
+        res_pool = run("sync-trainpool")
+        self.assertEqual(res_pool.returncode, 0)
+        self.assertEqual([r["id"] for r in json.loads(train_pool.read_text(encoding="utf-8"))], ["primary"])
+
+        self.assertNotEqual(run("nonexistent-acct").returncode, 0)
+        self.assertNotEqual(run("primary", "nonexistent-svc").returncode, 0)
+        self.assertEqual(run("--lang", "fr", "status").returncode, 1)
+
+    def test_unified_status_with_quota_persists_refreshed_token_and_recommends(self):
+        import io
+        from contextlib import redirect_stdout
+
+        gswap.atomic_write_json(
+            gswap.gacct_registry_path(self.home),
+            [
+                {
+                    "id": "alice",
+                    "email": "alice@example.com",
+                    "colab": {
+                        "adc": str(self.home / "adc-a.json"),
+                        "sessions": str(self.home / "sess-a.json"),
+                        "train_pool": False,
+                    },
+                },
+                {"id": "bob", "email": "bob@example.com"},
+            ],
+        )
+        t1 = self.sample_token("1//r1", "ya29.old-a1", "alice@example.com")
+        t2 = self.sample_token("1//r2", "ya29.a2", "bob@example.com")
+        gswap.upsert_account(t1, home=self.home, make_active=True)
+        gswap.upsert_account(t2, home=self.home, make_active=False)
+        gswap.sync_live_stores(t1, home=self.home)
+
+        def fake_fetch(doc, home=None, timeout=12):
+            if doc["email"] == "alice@example.com":
+                refreshed = dict(doc, token="ya29.refreshed-a1")
+                groups = gswap.parse_agy_cli_quota(self.AGY_QUOTA.replace("60%", "20%"))
+                return refreshed, {"tier": "Pro", "project": "p1", "groups": groups, "source": "agy-cli"}
+            groups = gswap.parse_agy_cli_quota(self.AGY_QUOTA.replace("60%", "95%"))
+            return dict(doc), {"tier": "Ultra", "project": "p2", "groups": groups, "source": "agy-cli"}
+
+        fake_colab = {"balance_cu": 42.5, "rate": "0/hr", "active_assignments": 1}
+
+        buf_txt = io.StringIO()
+        buf_json = io.StringIO()
+        with patch.object(gswap, "fetch_quota_summary", side_effect=fake_fetch), patch.object(
+            gswap, "fetch_colab_usage_summary", return_value=fake_colab
+        ):
+            with redirect_stdout(buf_txt):
+                rc_txt = gswap.print_unified_status(include_quota=True, as_json=False, home=self.home)
+            with redirect_stdout(buf_json):
+                rc_json = gswap.print_unified_status(include_quota=True, as_json=True, home=self.home)
+
+        self.assertEqual((rc_txt, rc_json), (0, 0))
+        self.assertIn("42.50 CU", buf_txt.getvalue())
+        self.assertIn("Recommended AGY account: bob@example.com", buf_txt.getvalue())
+        data = json.loads(buf_json.getvalue())
+        self.assertEqual(data["recommended_agy_email"], "bob@example.com")
+        self.assertEqual(data["accounts"][0]["gemini_headroom"], 20.0)
+        self.assertEqual(data["accounts"][1]["gemini_headroom"], 95.0)
+        self.assertEqual(gswap.load_slot_token(1, "alice@example.com", home=self.home)["token"], "ya29.refreshed-a1")
+        self.assertEqual(gswap.read_live_cli_token(self.home)["token"], "ya29.refreshed-a1")
+
+    def test_discover_oauth_client_prefers_near_id_and_caches(self):
+        fake_agy = self.home / ".local" / "bin" / "agy"
+        fake_agy.parent.mkdir(parents=True, exist_ok=True)
+        far_secret = b"GOCSPX-" + b"A" * 28
+        near_secret = b"GOCSPX-" + b"B" * 28
+        blob = far_secret + (b"\x00" * 10000) + gswap.DEFAULT_CLIENT_ID.encode("ascii") + b"..." + near_secret
+        fake_agy.write_bytes(blob)
+
+        with patch.dict(os.environ, {"AGYSWAP_CLIENT_ID": "", "AGYSWAP_CLIENT_SECRET": ""}), patch.object(
+            gswap.shutil, "which", return_value=str(fake_agy)
+        ):
+            cid, sec = gswap.discover_oauth_client(self.home)
+        self.assertEqual(cid, gswap.DEFAULT_CLIENT_ID)
+        self.assertEqual(sec, near_secret.decode("ascii"))
+
+        # Subsequent call reads from cache even after binary disappears
+        fake_agy.unlink()
+        with patch.dict(os.environ, {"AGYSWAP_CLIENT_ID": "", "AGYSWAP_CLIENT_SECRET": ""}), patch.object(
+            gswap.shutil, "which", return_value=None
+        ):
+            cid2, sec2 = gswap.discover_oauth_client(self.home)
+        self.assertEqual((cid2, sec2), (gswap.DEFAULT_CLIENT_ID, near_secret.decode("ascii")))
+
+    def test_login_service_gcloud_drive_and_agy_rollback(self):
+        gswap.atomic_write_json(
+            gswap.gacct_registry_path(self.home),
+            [{"id": "alice", "email": "alice@example.com"}],
+        )
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            if "listremotes" in cmd:
+                return gswap.subprocess.CompletedProcess(cmd, 0, "", "")
+            return gswap.subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with patch.object(gswap.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(gswap.login_service("alice", "gcloud", home=self.home), 0)
+            self.assertEqual(gswap.login_service("alice", "drive", home=self.home), 0)
+
+        reg = gswap.load_gacct_registry(self.home)
+        self.assertEqual(reg[0]["gcloud"]["configuration"], "alice")
+        self.assertEqual(reg[0]["drive"]["remote"], "gd-alice")
+
+        # AGY login with wrong email rolls back to previous live token
+        prev = self.sample_token("1//prev", "ya29.prev", "prev@example.com")
+        wrong = self.sample_token("1//wrong", "ya29.wrong", "other@example.com")
+        gswap.sync_live_stores(prev, home=self.home)
+
+        def fake_agy_login(cmd, **kw):
+            if cmd == ["agy", "login"]:
+                gswap.atomic_write_json(
+                    gswap.cli_token_path(self.home),
+                    gswap.clean_cli_token_payload(wrong, self.home),
+                    mode=0o600,
+                )
+            return gswap.subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with patch.object(gswap.subprocess, "run", side_effect=fake_agy_login), patch.object(
+            gswap, "resolve_token_and_email", return_value=(wrong, "other@example.com")
+        ):
+            rc = gswap.login_service("alice", "agy", home=self.home)
+        self.assertEqual(rc, 1)
+        self.assertEqual(gswap.read_live_cli_token(self.home)["refresh_token"], "1//prev")
+
+    def test_interactive_menu_more_and_discover_subflows(self):
+        gcloud_dir = self.home / ".config" / "gcloud"
+        train_pool = self.home / ".config" / "train-pool" / "colab_accounts.json"
+        gswap.atomic_write_json(gswap.gacct_settings_path(self.home), {"train_pool_registry": str(train_pool)})
+        gswap.atomic_write_json(
+            gswap.gacct_registry_path(self.home),
+            [
+                {
+                    "id": "alice",
+                    "email": "alice@example.com",
+                    "colab": {"adc": str(self.home / "adc-a.json"), "sessions": str(self.home / "s-a.json"), "train_pool": True},
+                    "gcloud": {"config_dir": str(gcloud_dir), "configuration": "alice-cfg", "project": None},
+                },
+                {
+                    "id": "bob",
+                    "email": "bob@example.com",
+                    "gcloud": {"config_dir": str(gcloud_dir), "configuration": "bob-cfg", "project": None},
+                },
+            ],
+        )
+        t1 = self.sample_token("1//r1", "ya29.a1", "alice@example.com")
+        gswap.sync_live_stores(t1, home=self.home)
+
+        # Discover local live AGY token (n -> d), switch gcloud (m -> 2 -> 2), sync trainpool (m -> 5),
+        # cancel remove (m -> 4 -> 1 -> b), then confirm remove (m -> 4 -> 1 -> y), quit (q)
+        with patch.dict(os.environ, {"HOME": str(self.home)}), patch.object(
+            gswap, "read_keyring_token", return_value=None
+        ), patch("builtins.input", side_effect=["n", "d", "m", "2", "2", "m", "5", "m", "4", "1", "b", "m", "4", "1", "y", "q"]):
+            rc = gswap.interactive_menu(home=self.home)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual((gcloud_dir / "active_config").read_text(encoding="utf-8").strip(), "bob-cfg")
+        self.assertEqual([r["id"] for r in json.loads(train_pool.read_text(encoding="utf-8"))], ["alice"])
+        self.assertEqual(gswap.load_sequence(self.home)["sequence"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
