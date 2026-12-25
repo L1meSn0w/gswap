@@ -25,7 +25,6 @@ For scripts and agents (people use the menu):
 """
 from __future__ import annotations
 
-import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
@@ -200,8 +199,6 @@ def _strip_lang_flags(argv: list[str], home: Path | None = None) -> list[str]:
             break
         if len(cleaned) >= 2 and cleaned[1] in _PASSTHROUGH_SERVICES and cleaned[0] not in (
             "use",
-            "switch",
-            "sw",
             "login",
         ):
             cleaned.extend(argv[i:])
@@ -2698,7 +2695,11 @@ def interactive_menu(home: Path | None = None) -> int:
             if not l_pick or l_pick == "b":
                 continue
             if l_pick == "d":
-                if main_agyswap(["add", "--discover"]) == 0:
+                try:
+                    discover_local_agy_accounts(home=home)
+                except AgySwapError as exc:
+                    print(f"✗ {exc}", file=sys.stderr)
+                else:
                     for meta in load_sequence(home)["accounts"].values():
                         _join_agy_pool(meta["email"], meta.get("alias") or "", home=home)
                 continue
@@ -2749,347 +2750,122 @@ def interactive_menu(home: Path | None = None) -> int:
     return 0
 
 
-# ---------------------------------------------------------------------------
-# CLI Parsers & Entry Points
-# ---------------------------------------------------------------------------
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="gswap",
-        description=_t(
-            "Google 多账号 (AGY · Colab · Drive · GCloud) 切换与额度查看工具",
-            "Google multi-account (AGY · Colab · Drive · GCloud) switcher & quota tool",
-        ),
-    )
-    parser.add_argument(
-        "command",
-        nargs="?",
-        default="switch",
-        help=_t(
-            "子命令: switch / next / list / status / add / login / remove / lang",
-            "Subcommand: switch / next / list / status / add / login / remove / lang",
-        ),
-    )
-    parser.add_argument(
-        "target",
-        nargs="?",
-        default=None,
-        help=_t("目标账号序号、邮箱或别名", "Target account slot, email, or alias"),
-    )
-    parser.add_argument("--alias", help=_t("为账号指定别名", "Assign an alias to the account"))
-    parser.add_argument("--from-file", help=_t("从指定 token 文件导入账号", "Import account from a token file"))
-    parser.add_argument(
-        "--from-keyring",
-        action="store_true",
-        help=_t("从系统 Keyring 导入账号", "Import account from OS keyring"),
-    )
-    parser.add_argument(
-        "--discover",
-        action="store_true",
-        help=_t("自动扫描当前 CLI token 文件和 Keyring 并导入全部账号", "Auto-discover and import accounts from CLI token file and OS keyring"),
-    )
-    parser.add_argument(
-        "--no-quota",
-        action="store_true",
-        help=_t("list/status 时跳过实时额度查询", "Skip real-time quota query during list/status"),
-    )
-    parser.add_argument("--json", action="store_true", help=_t("以 JSON 格式输出", "Output in JSON format"))
-    parser.add_argument("--lang", "-L", help=_t("界面语言 (zh 或 en)", "Display language (zh or en)"))
-    return parser
-
-
-def handle_lang_command(arg: str | None = None, home: Path | None = None) -> int:
-    if not arg:
-        cur = get_lang(home)
-        lbl = "简体中文 (zh)" if cur == "zh" else "English (en)"
-        print(_t(f"当前语言: {lbl} (使用 `gswap lang en` 或 `gswap lang zh` 切换)", f"Current language: {lbl} (use `gswap lang zh` or `gswap lang en` to switch)", home=home))
-        return 0
-    try:
-        norm = save_lang_setting(arg, home=home)
-    except AgySwapError as exc:
-        print(f"✗ {exc}", file=sys.stderr)
-        return 1
-    print(
-        _t(
-            f"✓ 默认语言已保存为: 简体中文 ({norm})",
-            f"✓ Default language saved as: English ({norm})",
-            home=home,
-        )
-    )
-    return 0
-
-
-def main_agyswap(argv: list[str] | None = None) -> int:
-    try:
-        if argv is not None:
-            argv = _strip_lang_flags(list(argv))
-        parser = build_parser()
-        args = parser.parse_args(argv)
-        if getattr(args, "lang", None):
-            set_lang(args.lang)
-    except AgySwapError as exc:
-        print(f"✗ {exc}", file=sys.stderr)
-        return 1
-    cmd = (args.command or "switch").strip().lower()
-
-    try:
-        if cmd == "lang":
-            return handle_lang_command(args.target)
-
-        if cmd in ("list", "ls", "status", "quota"):
-            data = collect_status(include_quota=not args.no_quota)
-            if args.json:
-                print(json.dumps(data, ensure_ascii=False, indent=2))
-            else:
-                print_status_table(data, include_quota=not args.no_quota)
-            return 0
-
-        if cmd == "add":
-            added: list[dict[str, Any]] = []
-            if args.discover:
-                kr_doc = read_keyring_token()
-                if kr_doc:
-                    num, email, is_new = upsert_account(kr_doc, make_active=False)
-                    added.append({"slot": num, "email": email, "source": "keyring", "new": is_new})
-                live_doc = read_live_cli_token()
-                if live_doc:
-                    num, email, is_new = upsert_account(live_doc, make_active=True)
-                    added.append({"slot": num, "email": email, "source": "cli_file", "new": is_new})
-                if not added:
-                    raise AgySwapError(
-                        _t(
-                            "未在 CLI token 文件或 Keyring 中发现有效账号",
-                            "No valid account found in CLI token file or OS keyring",
-                        )
-                    )
-            elif args.from_keyring:
-                kr_doc = read_keyring_token()
-                if not kr_doc:
-                    raise AgySwapError(
-                        _t(
-                            "Keyring 中未找到 gemini/antigravity 凭据",
-                            "No gemini/antigravity credentials found in OS keyring",
-                        )
-                    )
-                num, email, is_new = upsert_account(kr_doc, alias=args.alias)
-                added.append({"slot": num, "email": email, "source": "keyring", "new": is_new})
-            elif args.from_file:
-                raw = Path(args.from_file).expanduser().read_text(encoding="utf-8")
-                doc = parse_token_blob(raw)
-                num, email, is_new = upsert_account(doc, alias=args.alias)
-                added.append({"slot": num, "email": email, "source": args.from_file, "new": is_new})
-            else:
-                live_doc = read_live_cli_token()
-                if not live_doc:
-                    raise AgySwapError(
-                        _t(
-                            "未找到当前 Antigravity CLI 登录凭据，请先运行 `agy login` 或使用 `--from-keyring`",
-                            "No active Antigravity CLI credentials found; run `agy login` first or pass `--from-keyring`",
-                        )
-                    )
-                num, email, is_new = upsert_account(live_doc, alias=args.alias, make_active=True)
-                added.append({"slot": num, "email": email, "source": "cli_file", "new": is_new})
-
-            if args.json:
-                print(json.dumps({"ok": True, "added": added}, ensure_ascii=False, indent=2))
-            else:
-                for item in added:
-                    if get_lang() == "zh":
-                        action = "已添加" if item["new"] else "已更新"
-                        print(f"✓ {action} 槽位 [{item['slot']}] {item['email']} (来源: {item['source']})")
-                    else:
-                        action = "Added" if item["new"] else "Updated"
-                        print(f"✓ {action} slot [{item['slot']}] {item['email']} (source: {item['source']})")
-            return 0
-
-        if cmd == "login":
-            seq = load_sequence()
-            save_current_live_to_slot(seq)
-            for p in (cli_token_path(), standalone_token_path()):
-                if p.exists():
-                    try:
-                        os.chmod(p, 0o600)
-                    except OSError:
-                        pass
-            subprocess.run(["agy", "logout"], check=False)
-            rc = subprocess.run(["agy", "login"]).returncode
-            if rc != 0:
-                raise AgySwapError(
-                    _t(f"`agy login` 退出码非零: {rc}", f"`agy login` exited with non-zero status: {rc}")
-                )
-            live_doc = read_live_cli_token() or read_keyring_token()
-            if not live_doc:
-                raise AgySwapError(
-                    _t("登录后未检测到新的 Antigravity 凭据", "No new Antigravity credentials detected after login")
-                )
-            num, email, is_new = upsert_account(live_doc, alias=args.alias, make_active=True)
-            doc = load_slot_token(num, email)
-            sync_live_stores(doc)
-            print(
-                _t(
-                    f"✓ 已登录并保存至槽位 [{num}] {email}",
-                    f"✓ Logged in and saved to slot [{num}] {email}",
-                )
-            )
-            return 0
-
-        if cmd in ("remove", "rm", "delete"):
-            if not args.target:
-                raise AgySwapError(
-                    _t(
-                        "请指定要移除的账号序号或邮箱，例如: `gswap remove 2`",
-                        "Specify the slot number or email to remove, e.g.: `gswap remove 2`",
-                    )
-                )
-            res = remove_slot(args.target)
-            if args.json:
-                print(json.dumps(res, ensure_ascii=False, indent=2))
-            else:
-                print(
-                    _t(
-                        f"✓ 已移除槽位 [{res['removed_slot']}] {res['email']}",
-                        f"✓ Removed slot [{res['removed_slot']}] {res['email']}",
-                    )
-                )
-            return 0
-
-        if cmd == "best":
-            return switch_best(as_json=args.json)
-        if cmd in ("switch", "sw", "next"):
-            res = switch_to(args.target if cmd != "next" else None)
-        else:
-            res = switch_to(cmd)
-
-        if args.json:
-            print(json.dumps(res, ensure_ascii=False, indent=2))
-        else:
-            if res.get("refresh_warning"):
-                print(f"! {res['refresh_warning']}", file=sys.stderr)
-            print(
-                _t(
-                    f"✓ 已切换 Antigravity CLI 账号 → [{res['slot']}] {res['email']} ({res['alias']})",
-                    f"✓ Switched Antigravity CLI account → [{res['slot']}] {res['email']} ({res['alias']})",
-                )
-            )
-        return 0
-
-    except AgySwapError as exc:
-        if args.json:
-            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
-        else:
-            print(f"✗ {exc}", file=sys.stderr)
-        return 1
-
-
-def main_gswap(argv: list[str]) -> int:
-    try:
-        argv = _strip_lang_flags(argv)
-    except AgySwapError as exc:
-        print(f"✗ {exc}", file=sys.stderr)
-        return 1
-    if not argv:
-        if sys.stdin.isatty() and sys.stdout.isatty():
-            return interactive_menu()
-        return print_unified_status(include_quota=False)
-
-    first = argv[0]
-    if first in ("-h", "--help", "help"):
-        print(get_help_text())
-        return 0
-    if first in ("status", "-s", "--status"):
-        with_q = "-q" in argv[1:] or "--quota" in argv[1:]
-        as_json = "--json" in argv[1:]
-        rest = [x for x in argv[1:] if x not in ("-q", "--quota", "--json", "--no-quota")]
-        return print_unified_status(include_quota=with_q, target=rest[0] if rest else None, as_json=as_json)
-    if first in ("quota", "-q", "--quota"):
-        as_json = "--json" in argv[1:]
-        rest = [x for x in argv[1:] if x != "--json"]
-        return print_unified_status(include_quota=True, target=rest[0] if rest else None, as_json=as_json)
-    if first == "auto":
-        try:
-            return auto_switch(as_json="--json" in argv[1:], dry_run="--dry-run" in argv[1:])
-        except AgySwapError as exc:
-            print(f"✗ {exc}", file=sys.stderr)
-            return 1
-    if first == "best":
-        try:
-            return switch_best(as_json="--json" in argv[1:])
-        except AgySwapError as exc:
-            print(f"✗ {exc}", file=sys.stderr)
-            return 1
-    if first == "sync-trainpool":
-        return sync_trainpool()
-    if first == "login" and len(argv) == 3 and not argv[1].startswith("-"):
-        return login_service(argv[1], argv[2])
-    if first == "use" and len(argv) >= 2:
-        try:
-            svc = argv[2] if len(argv) > 2 else "all"
-            return use_unified_account(argv[1], svc)
-        except AgySwapError as exc:
-            print(f"✗ {exc}", file=sys.stderr)
-            return 1
-
-    # Account-scoped dispatch: `gswap <id> colab|usage|drive|gcloud|agy ...`
-    accounts = load_gacct_registry(sync_back=True)
-    acct = resolve_gacct_account(accounts, first)
-    if acct is None:
-        sys.exit(
+def discover_local_agy_accounts(home: Path | None = None) -> list[dict[str, Any]]:
+    """Import any Antigravity credentials already present in the OS keyring or CLI token files."""
+    added: list[dict[str, Any]] = []
+    kr_doc = read_keyring_token()
+    if kr_doc:
+        num, email, is_new = upsert_account(kr_doc, make_active=False, home=home)
+        added.append({"slot": num, "email": email, "source": "keyring", "new": is_new})
+    live_doc = read_live_cli_token(home)
+    if live_doc:
+        num, email, is_new = upsert_account(live_doc, make_active=True, home=home)
+        added.append({"slot": num, "email": email, "source": "cli_file", "new": is_new})
+    if not added:
+        raise AgySwapError(
             _t(
-                f"gswap: 未知账号 '{first}' (请查看: gswap status)",
-                f"gswap: unknown account '{first}' (see: gswap status)",
+                "未在 CLI token 文件或 Keyring 中发现有效账号",
+                "No valid account found in CLI token file or OS keyring",
+                home=home,
             )
         )
+    for item in added:
+        if get_lang(home) == "zh":
+            action = "已添加" if item["new"] else "已更新"
+            print(f"✓ {action} 槽位 [{item['slot']}] {item['email']} (来源: {item['source']})")
+        else:
+            action = "Added" if item["new"] else "Updated"
+            print(f"✓ {action} slot [{item['slot']}] {item['email']} (source: {item['source']})")
+    return added
 
-    if len(argv) == 1:
-        try:
-            return use_unified_account(acct["id"], "all")
-        except AgySwapError as exc:
-            print(f"✗ {exc}", file=sys.stderr)
-            return 1
 
-    svc, rest = argv[1], argv[2:]
-    if svc == "colab":
-        run_colab_service(acct, rest)
-    elif svc == "usage":
-        run_colab_service(acct, ["usage"])
-    elif svc == "drive":
-        run_drive_service(acct, rest)
-    elif svc == "gcloud":
-        run_gcloud_service(acct, rest)
-    elif svc == "agy":
-        rc = use_unified_account(acct["id"], "agy")
-        if rc == 0 and rest:
-            agy_bin = shutil.which("agy") or str(Path.home() / ".local" / "bin" / "agy")
-            loaded = _load_agy_pool()
-            if loaded:
-                mod, cfg_path, st_path, p_path = loaded
-                cmd, pool_env, _ = mod.build_exec_invocation(
-                    agy_bin, rest, cfg_path=cfg_path, st_path=st_path, p_path=p_path,
-                    account_name=acct["email"],
-                )
-                _exec_service(cmd, env=pool_env)
-            else:
-                _exec_service([agy_bin, *rest])
-        return rc
-    else:
-        sys.exit(
-            _t(
-                f"gswap: 未知服务 '{svc}' (可选: colab|usage|drive|gcloud|agy)",
-                f"gswap: unknown service '{svc}' (colab|usage|drive|gcloud|agy)",
-            )
-        )
-    return 0
+# ---------------------------------------------------------------------------
+# CLI Entry Point
+# ---------------------------------------------------------------------------
 
 
 def main(argv: list[str] | None = None) -> int:
-    # When called programmatically by unit tests (`main([...])`), preserve agyswap CLI parser
-    if argv is not None:
-        return main_agyswap(argv)
-    prog = Path(sys.argv[0]).name.lower()
-    if prog in ("aswap", "agyswap", "agyswap.py"):
-        return main_agyswap(sys.argv[1:])
-    return main_gswap(sys.argv[1:])
+    try:
+        args = _strip_lang_flags(list(sys.argv[1:] if argv is None else argv))
+        if not args:
+            if sys.stdin.isatty() and sys.stdout.isatty():
+                return interactive_menu()
+            return print_unified_status(include_quota=False)
+
+        first = args[0]
+        if first in ("-h", "--help", "help"):
+            print(get_help_text())
+            return 0
+        if first in ("status", "-s", "--status"):
+            with_q = "-q" in args[1:] or "--quota" in args[1:]
+            as_json = "--json" in args[1:]
+            rest = [x for x in args[1:] if x not in ("-q", "--quota", "--json", "--no-quota")]
+            return print_unified_status(include_quota=with_q, target=rest[0] if rest else None, as_json=as_json)
+        if first in ("quota", "-q", "--quota"):
+            as_json = "--json" in args[1:]
+            rest = [x for x in args[1:] if x != "--json"]
+            return print_unified_status(include_quota=True, target=rest[0] if rest else None, as_json=as_json)
+        if first == "auto":
+            return auto_switch(as_json="--json" in args[1:], dry_run="--dry-run" in args[1:])
+        if first == "best":
+            return switch_best(as_json="--json" in args[1:])
+        if first == "sync-trainpool":
+            return sync_trainpool()
+        if first == "login" and len(args) == 3 and not args[1].startswith("-"):
+            return login_service(args[1], args[2])
+        if first == "use" and len(args) >= 2:
+            svc = args[2] if len(args) > 2 else "all"
+            return use_unified_account(args[1], svc)
+
+        # Account-scoped dispatch: `gswap <id> colab|usage|drive|gcloud|agy ...`
+        accounts = load_gacct_registry(sync_back=True)
+        acct = resolve_gacct_account(accounts, first)
+        if acct is None:
+            sys.exit(
+                _t(
+                    f"gswap: 未知账号 '{first}' (请查看: gswap status)",
+                    f"gswap: unknown account '{first}' (see: gswap status)",
+                )
+            )
+
+        if len(args) == 1:
+            return use_unified_account(acct["id"], "all")
+
+        svc, rest = args[1], args[2:]
+        if svc == "colab":
+            run_colab_service(acct, rest)
+        elif svc == "usage":
+            run_colab_service(acct, ["usage"])
+        elif svc == "drive":
+            run_drive_service(acct, rest)
+        elif svc == "gcloud":
+            run_gcloud_service(acct, rest)
+        elif svc == "agy":
+            rc = use_unified_account(acct["id"], "agy")
+            if rc == 0 and rest:
+                agy_bin = agy_bin_path() or str(Path.home() / ".local" / "bin" / "agy")
+                loaded = _load_agy_pool()
+                if loaded:
+                    mod, cfg_path, st_path, p_path = loaded
+                    cmd, pool_env, _ = mod.build_exec_invocation(
+                        agy_bin, rest, cfg_path=cfg_path, st_path=st_path, p_path=p_path,
+                        account_name=acct["email"],
+                    )
+                    _exec_service(cmd, env=pool_env)
+                else:
+                    _exec_service([agy_bin, *rest])
+            return rc
+        else:
+            sys.exit(
+                _t(
+                    f"gswap: 未知服务 '{svc}' (可选: colab|usage|drive|gcloud|agy)",
+                    f"gswap: unknown service '{svc}' (colab|usage|drive|gcloud|agy)",
+                )
+            )
+        return 0
+    except AgySwapError as exc:
+        print(f"✗ {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
